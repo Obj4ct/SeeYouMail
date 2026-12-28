@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -518,22 +518,11 @@ const EmailCard: React.FC<{
 
   const extractedLinks = useMemo(() => extractHttpLinks(linkifiedHtml), [linkifiedHtml]);
 
-  const srcDoc = useMemo(() => {
-    const html = allowRemoteImages
+  const bodyHtml = useMemo(() => {
+    return allowRemoteImages
       ? linkifiedHtml.replace(/data-blocked-src=/g, 'src=')
       : linkifiedHtml;
-    const csp = allowRemoteImages
-      ? "default-src 'none'; img-src https: http: data: cid: blob:; style-src 'unsafe-inline';"
-      : "default-src 'none'; img-src data: cid: blob:; style-src 'unsafe-inline';";
-    const bg = isDark ? '#1a1a1e' : '#ffffff';
-    const fg = isDark ? '#e5e7eb' : '#1e293b';
-    const heading = isDark ? '#f8fafc' : '#0f172a';
-    const link = isDark ? '#60a5fa' : '#2563eb';
-    const codeBg = isDark ? 'rgba(255,255,255,0.08)' : '#f1f5f9';
-    const quoteBorder = isDark ? '#3f3f46' : '#cbd5e1';
-    const quoteFg = isDark ? '#a1a1aa' : '#64748b';
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:14px 6px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;}h1,h2,h3,h4{color:${heading};}img{max-width:100%;height:auto;}img[data-blocked-tracker]{display:none !important;}a{color:${link};text-decoration:underline;cursor:pointer;}code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style></head><body>${html}</body></html>`;
-  }, [linkifiedHtml, allowRemoteImages, isDark]);
+  }, [linkifiedHtml, allowRemoteImages]);
 
   const dateText = new Date(msg.sent_at * 1000).toLocaleString('zh-CN', {
     year: 'numeric',
@@ -655,21 +644,16 @@ const EmailCard: React.FC<{
             </div>
           )}
 
-          {/* Sandboxed Email Body */}
+          {/* Style-isolated Email Body (Shadow DOM) */}
           <div
-            className={`flex flex-col px-3 ${isDark ? 'bg-[#1a1a1e]' : 'bg-white'} ${
-              isSingle ? 'min-h-0 flex-1' : ''
+            className={`px-4 py-3 ${isDark ? 'bg-[#1a1a1e]' : 'bg-white'} ${
+              isSingle ? 'flex-1' : ''
             }`}
           >
-            <iframe
-              title={`mail-${msg.id}`}
-              sandbox="allow-popups allow-popups-to-escape-sandbox"
-              srcDoc={srcDoc}
-              className={
-                isSingle
-                  ? 'h-full min-h-[420px] w-full flex-1 border-0'
-                  : 'h-[min(68vh,720px)] min-h-[380px] w-full border-0'
-              }
+            <EmailBodyShadow
+              html={bodyHtml}
+              isDark={isDark}
+              onOpenLink={onOpenLink}
             />
           </div>
 
@@ -693,6 +677,57 @@ const EmailCard: React.FC<{
       )}
     </div>
   );
+};
+
+const EmailBodyShadow: React.FC<{
+  html: string;
+  isDark: boolean;
+  onOpenLink: (url: string) => void;
+}> = ({ html, isDark, onOpenLink }) => {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const shadowRef = useRef<ShadowRoot | null>(null);
+  const onOpenLinkRef = useRef(onOpenLink);
+  onOpenLinkRef.current = onOpenLink;
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const shadow = shadowRef.current ?? host.attachShadow({ mode: 'open' });
+    shadowRef.current = shadow;
+
+    const bg = isDark ? '#1a1a1e' : '#ffffff';
+    const fg = isDark ? '#e5e7eb' : '#1e293b';
+    const heading = isDark ? '#f8fafc' : '#0f172a';
+    const link = isDark ? '#60a5fa' : '#2563eb';
+    const codeBg = isDark ? 'rgba(255,255,255,0.08)' : '#f1f5f9';
+    const quoteBorder = isDark ? '#3f3f46' : '#cbd5e1';
+    const quoteFg = isDark ? '#a1a1aa' : '#64748b';
+
+    shadow.innerHTML = `<style>:host{display:block;width:100%;}.sym-body{margin:0;padding:4px 2px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;overflow-x:auto;}.sym-body h1,.sym-body h2,.sym-body h3,.sym-body h4{color:${heading};}.sym-body img{max-width:100%;height:auto;}.sym-body img[data-blocked-tracker]{display:none !important;}.sym-body a{color:${link};text-decoration:underline;cursor:pointer;}.sym-body code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}.sym-body pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}.sym-body blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style><div class="sym-body">${html}</div>`;
+
+    // Defensive cleanup: remove any unexpected script tags if present
+    shadow.querySelectorAll('script').forEach((el) => el.remove());
+
+    const handleClick = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href')?.trim();
+      if (!href) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (/^(https?:|mailto:)/i.test(href)) {
+        onOpenLinkRef.current(href);
+      }
+    };
+
+    shadow.addEventListener('click', handleClick);
+    return () => {
+      shadow.removeEventListener('click', handleClick);
+    };
+  }, [html, isDark]);
+
+  return <div ref={hostRef} className="w-full" />;
 };
 
 const ActionBtn: React.FC<{
