@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, FileDown, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import pkg from '../../package.json';
 import type { AccountSummary, AppConfig, DaemonStatus } from '../types';
 import {
   daemonCall,
@@ -375,7 +376,10 @@ export const SettingsModal: React.FC<Props> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
-              检查更新
+              <span>检查更新</span>
+              <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                v{pkg.version}
+              </span>
             </button>
             <button
               onClick={handleExportLogs}

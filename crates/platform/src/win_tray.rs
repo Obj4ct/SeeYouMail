@@ -112,9 +112,9 @@ impl WinTrayHandle {
     pub fn set_unread_count(&self, unread: u32) {
         self.shared.unread_count.store(unread, Ordering::Relaxed);
         let tip = if unread > 0 {
-            format!("SeeYouMail 思邮 - {unread} 封未读邮件")
+            format!("SeeYouMail 思邮 · 未读 {unread} 封")
         } else {
-            "SeeYouMail 思邮 - 后台待机中".to_string()
+            "SeeYouMail 思邮 · 暂无未读 · 后台守护中".to_string()
         };
         self.set_tooltip(&tip);
     }

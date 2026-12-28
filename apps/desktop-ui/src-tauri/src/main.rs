@@ -338,13 +338,20 @@ fn set_custom_data_dir(new_dir: String) -> Result<(), String> {
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let p = std::path::Path::new(&path);
+        use std::os::windows::process::CommandExt;
+        let normalized = path.replace('/', "\\");
+        let p = std::path::Path::new(&normalized);
         if p.is_file() {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", p.display()))
+            // explorer.exe expects `/select,"<path>"` (quotes around the path ONLY, not around /select,)
+            let escaped = normalized.replace('"', "");
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{escaped}\""))
                 .spawn();
         } else {
-            let _ = std::process::Command::new("explorer").arg(p).spawn();
+            let escaped = normalized.replace('"', "");
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("\"{escaped}\""))
+                .spawn();
         }
     }
     Ok(())

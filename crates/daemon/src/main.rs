@@ -106,9 +106,11 @@ fn main() {
                 }
             }
         })
-        .ok();
+        .ok()
+        .map(Arc::new);
 
         if let Some(ref t) = tray {
+            state.set_tray(Arc::clone(t));
             let unread = state.unread_total();
             t.set_unread_count(unread);
         }

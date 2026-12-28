@@ -180,6 +180,13 @@ pub async fn discover_folders(session: &mut TlsImapSession) -> Result<Vec<Discov
 
     let mut folders = Vec::new();
     for name in names {
+        if name
+            .attributes()
+            .iter()
+            .any(|a| matches!(a, NameAttribute::NoSelect))
+        {
+            continue;
+        }
         let remote_name = name.name().to_string();
         let role = detect_folder_role(&remote_name, name.attributes());
         let display_name = localized_folder_name(&remote_name, role.as_deref());
@@ -216,16 +223,17 @@ fn detect_folder_role(remote_name: &str, attrs: &[NameAttribute<'_>]) -> Option<
             _ => {}
         }
     }
-    let lower = remote_name.to_ascii_lowercase();
-    if lower.contains("sent") || lower.contains("已发送") {
+    let decoded = decode_imap_utf7(remote_name);
+    let lower = decoded.to_ascii_lowercase();
+    if lower.contains("sent") || decoded.contains("已发送") {
         Some("sent".to_string())
-    } else if lower.contains("draft") || lower.contains("草稿") {
+    } else if lower.contains("draft") || decoded.contains("草稿") {
         Some("drafts".to_string())
-    } else if lower.contains("trash") || lower.contains("deleted") || lower.contains("已删除") {
+    } else if lower.contains("trash") || lower.contains("deleted") || decoded.contains("已删除") {
         Some("trash".to_string())
-    } else if lower.contains("junk") || lower.contains("spam") || lower.contains("垃圾") {
+    } else if lower.contains("junk") || lower.contains("spam") || decoded.contains("垃圾") {
         Some("junk".to_string())
-    } else if lower.contains("archive") || lower.contains("归档") {
+    } else if lower.contains("archive") || decoded.contains("归档") {
         Some("archive".to_string())
     } else {
         None
@@ -240,12 +248,75 @@ fn localized_folder_name(remote_name: &str, role: Option<&str>) -> String {
         Some("trash") => "已删除".to_string(),
         Some("junk") => "垃圾邮件".to_string(),
         Some("archive") => "归档".to_string(),
-        _ => remote_name
-            .rsplit(['/', '.'])
-            .next()
-            .unwrap_or(remote_name)
-            .to_string(),
+        _ => {
+            let decoded = decode_imap_utf7(remote_name);
+            decoded
+                .rsplit(['/', '.'])
+                .next()
+                .unwrap_or(&decoded)
+                .to_string()
+        }
     }
+}
+
+/// Decode IMAP Modified UTF-7 folder names (RFC 3501 Section 5.1.3) into UTF-8.
+pub fn decode_imap_utf7(input: &str) -> String {
+    fn b64_val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b',' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                out.push('&');
+                i += 2;
+                continue;
+            }
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'-') {
+                let end = i + 1 + rel_end;
+                let encoded = &bytes[i + 1..end];
+                let mut acc: u32 = 0;
+                let mut bits: u32 = 0;
+                let mut raw: Vec<u8> = Vec::with_capacity(encoded.len());
+                let mut ok = true;
+                for &ch in encoded {
+                    if let Some(v) = b64_val(ch) {
+                        acc = (acc << 6) | (v as u32);
+                        bits += 6;
+                        if bits >= 8 {
+                            bits -= 8;
+                            raw.push(((acc >> bits) & 0xff) as u8);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && raw.len() >= 2 && raw.len() % 2 == 0 {
+                    let u16s: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    out.push_str(&String::from_utf16_lossy(&u16s));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// Fetch new UIDs strictly greater than `since_uid` (capped to `max_batch` most recent).

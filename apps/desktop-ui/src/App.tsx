@@ -118,6 +118,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [threadDetails, setThreadDetails] = useState<MessageDetail[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [pullSyncHint, setPullSyncHint] = useState(false);
+  const topWheelAccumRef = useRef(0);
+  const lastWheelSyncAtRef = useRef(0);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeReplyTo, setComposeReplyTo] = useState<MessageDetail | null>(null);
@@ -237,13 +240,16 @@ export default function App() {
   const threaded = (config?.view_mode ?? 'threaded') === 'threaded';
   const compact = (config?.density ?? 'comfortable') === 'compact';
 
+  const refreshSeqRef = useRef(0);
   const refreshMetaAndList = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     const [accs, fls, cnt, drf] = await Promise.all([
       listAccounts(),
       listFolders(),
       getSidebarCounts(),
       listDrafts(),
     ]);
+    if (seq !== refreshSeqRef.current) return;
     setAccounts(accs);
     setFolders(fls);
     setCounts(cnt);
@@ -263,8 +269,12 @@ export default function App() {
           filter,
           threaded,
         });
+    if (seq !== refreshSeqRef.current) return;
     setMessages(list);
   }, [scope, activeFolderId, filter, threaded, searchQuery]);
+
+  const refreshRef = useRef(refreshMetaAndList);
+  refreshRef.current = refreshMetaAndList;
 
   // Initial bootstrap
   useEffect(() => {
@@ -319,14 +329,16 @@ export default function App() {
     };
   }, [selectedId, messages, threaded, effectiveGrouping, correspondentGroupIds]);
 
-  // Subscribe to daemon real-time events
+  // Subscribe to daemon real-time events (single subscription with live refreshRef)
   useEffect(() => {
+    let active = true;
     let unlistenDaemon: (() => void) | undefined;
     let unlistenFlush: (() => void) | undefined;
 
     subscribeDaemonEvents((event, payload) => {
+      if (!active) return;
       if (event === 'event.db_changed' || event === 'event.new_mail') {
-        refreshMetaAndList();
+        refreshRef.current();
       } else if (event === 'event.sync_progress') {
         const phase = String(payload.phase ?? '');
         const msg = typeof payload.message === 'string' ? payload.message : '';
@@ -355,17 +367,30 @@ export default function App() {
           setSelectedId(payload.open_message_id);
         }
       }
-    }).then((fn) => (unlistenDaemon = fn));
+    }).then((fn) => {
+      if (active) {
+        unlistenDaemon = fn;
+      } else {
+        fn();
+      }
+    });
 
     subscribeFlushEvent(() => {
       // Save any active state silently before delayed exit
-    }).then((fn) => (unlistenFlush = fn));
+    }).then((fn) => {
+      if (active) {
+        unlistenFlush = fn;
+      } else {
+        fn();
+      }
+    });
 
     return () => {
+      active = false;
       unlistenDaemon?.();
       unlistenFlush?.();
     };
-  }, [refreshMetaAndList, showToast]);
+  }, [showToast]);
 
   // Undo-send countdown timer
   useEffect(() => {
@@ -485,8 +510,32 @@ export default function App() {
   const foldersByAccount = useMemo(() => {
     const map = new Map<string, FolderRow[]>();
     for (const f of folders) {
+      // Hide empty IMAP virtual container folders like "[Gmail]"
+      if (f.remote_name.trim().toLowerCase() === '[gmail]' && f.total_count === 0) {
+        continue;
+      }
       const arr = map.get(f.account_id) ?? [];
-      arr.push(f);
+      const decodedName = decodeImapUtf7(f.display_name || f.remote_name);
+      const display_name = decodedName.split(/[/.]/).pop() || decodedName;
+      const item: FolderRow = { ...f, display_name };
+
+      if (item.role) {
+        const dupIdx = arr.findIndex((existing) => existing.role === item.role);
+        if (dupIdx !== -1) {
+          const existing = arr[dupIdx];
+          const existingIsRemote = existing.remote_name.includes('/');
+          const currentIsRemote = item.remote_name.includes('/');
+          const preferCurrent =
+            item.total_count > existing.total_count ||
+            (item.total_count === existing.total_count && currentIsRemote && !existingIsRemote);
+          if (preferCurrent) {
+            arr[dupIdx] = item;
+          }
+          map.set(f.account_id, arr);
+          continue;
+        }
+      }
+      arr.push(item);
       map.set(f.account_id, arr);
     }
     return map;
@@ -664,6 +713,28 @@ export default function App() {
       showToast(`同步失败：${String(e)}`);
     } finally {
       setTimeout(() => setSyncing(false), 1200);
+    }
+  };
+
+  const handleListWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = listParentRef.current;
+    if (!el || scope === 'drafts') return;
+    if (el.scrollTop <= 0 && e.deltaY < 0) {
+      topWheelAccumRef.current += Math.abs(e.deltaY);
+      const now = Date.now();
+      if (topWheelAccumRef.current >= 120 && !syncing && now - lastWheelSyncAtRef.current > 3500) {
+        topWheelAccumRef.current = 0;
+        lastWheelSyncAtRef.current = now;
+        setPullSyncHint(true);
+        triggerSync().finally(() => {
+          setTimeout(() => setPullSyncHint(false), 1400);
+        });
+      } else if (topWheelAccumRef.current >= 40) {
+        setPullSyncHint(true);
+      }
+    } else if (e.deltaY > 0) {
+      topWheelAccumRef.current = 0;
+      if (!syncing) setPullSyncHint(false);
     }
   };
 
@@ -1104,7 +1175,17 @@ export default function App() {
           </div>
         </div>
 
-        <div ref={listParentRef} className="relative flex-1 overflow-y-auto">
+        <div
+          ref={listParentRef}
+          onWheel={handleListWheel}
+          className="relative flex-1 overflow-y-auto"
+        >
+          {(pullSyncHint || (syncing && scope !== 'drafts')) && (
+            <div className="sticky top-0 z-20 flex items-center justify-center gap-1.5 border-b border-blue-200/80 bg-blue-50 py-1.5 text-[11px] font-semibold text-blue-700 dark:border-blue-500/30 dark:bg-blue-950/90 dark:text-blue-200">
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? '正在同步最新邮件…' : '继续向上滚动以同步邮件'}</span>
+            </div>
+          )}
           {scope === 'drafts' ? (
             drafts.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-slate-400">
@@ -1473,6 +1554,32 @@ const AVATAR_PALETTE = [
   '#f59e0b', '#06b6d4', '#14b8a6', '#ef4444',
 ];
 
+function decodeImapUtf7(input: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,';
+  return input.replace(/&([^-]*)-/g, (full, encoded: string) => {
+    if (encoded === '') return '&';
+    let acc = 0;
+    let bits = 0;
+    const bytes: number[] = [];
+    for (let i = 0; i < encoded.length; i++) {
+      const v = alphabet.indexOf(encoded[i]);
+      if (v === -1) return full;
+      acc = (acc << 6) | v;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((acc >> bits) & 0xff);
+      }
+    }
+    if (bytes.length < 2 || bytes.length % 2 !== 0) return full;
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 2) {
+      out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    }
+    return out;
+  });
+}
+
 function avatarColor(seed: string): string {
   let h = 0;
   for (let i = 0; i < seed.length; i++) {
@@ -1492,13 +1599,15 @@ const NavItem: React.FC<{
   <button
     onClick={onClick}
     title={badge && badge > 0 ? `${label} (${badge})` : label}
-    className={`relative flex h-10 w-full items-center justify-between overflow-hidden rounded-xl transition-colors duration-200 ${
+    className={`relative flex h-10 items-center overflow-hidden rounded-xl transition-colors duration-200 ${
+      collapsed ? 'mx-auto w-10 justify-center' : 'w-full justify-between'
+    } ${
       active
         ? 'nav-active-pill font-semibold'
         : 'text-slate-700 hover:bg-black/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.07]'
     }`}
   >
-    <span className="flex min-w-0 items-center">
+    <span className={`flex min-w-0 items-center ${collapsed ? 'justify-center' : ''}`}>
       <span className="relative flex h-10 w-10 shrink-0 items-center justify-center">
         {icon}
         {collapsed && typeof badge === 'number' && badge > 0 && (
@@ -1507,13 +1616,11 @@ const NavItem: React.FC<{
           </span>
         )}
       </span>
-      <span
-        className={`whitespace-nowrap pr-2 transition-opacity duration-200 ${
-          collapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-75'
-        }`}
-      >
-        {label}
-      </span>
+      {!collapsed && (
+        <span className="whitespace-nowrap pr-2 transition-opacity duration-200">
+          {label}
+        </span>
+      )}
     </span>
     {!collapsed && typeof badge === 'number' && badge > 0 && (
       <span

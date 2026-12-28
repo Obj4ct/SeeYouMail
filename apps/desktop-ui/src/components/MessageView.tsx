@@ -235,21 +235,26 @@ export const MessageView: React.FC<Props> = ({
     }
   };
 
-  const handleExportEml = async (msg: MessageDetail) => {
+  const handleExportEml = async (targetMessages: MessageDetail[]) => {
+    if (targetMessages.length === 0) return;
     try {
       const targetDir = await pickFolder('选择导出 .eml 邮件的保存目录');
       if (!targetDir) return;
       const res = await daemonCall<{ exported_count: number; output_paths: string[] }>(
         'export.eml',
         {
-          message_ids: [msg.id],
+          message_ids: targetMessages.map((m) => m.id),
           target_dir: targetDir,
           as_zip: false,
         }
       );
       const firstPath = res.output_paths[0];
       if (firstPath) {
-        onToast(`已导出到：${firstPath}`);
+        onToast(
+          res.exported_count > 1
+            ? `已导出 ${res.exported_count} 封邮件到：${targetDir}`
+            : `已导出到：${firstPath}`
+        );
         await revealInExplorer(firstPath);
       } else {
         onToast(`已导出 ${res.exported_count} 封邮件 (.eml)`);
@@ -326,7 +331,27 @@ export const MessageView: React.FC<Props> = ({
           >
             <Star className={`h-4 w-4 ${primary.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />
           </ActionBtn>
-          <ActionBtn onClick={() => handleExportEml(primary)} title="导出 .eml">
+          <ActionBtn
+            onClick={async () => {
+              const raw = primary.text_plain?.trim();
+              const text =
+                raw ||
+                primary.html_sanitized
+                  .replace(/<br\s*\/?>/gi, '\n')
+                  .replace(/<\/p>/gi, '\n\n')
+                  .replace(/<[^>]+>/g, '')
+                  .trim();
+              await copyText(text);
+              onToast('已复制邮件正文');
+            }}
+            title="复制正文"
+          >
+            <Copy className="h-4 w-4" />
+          </ActionBtn>
+          <ActionBtn
+            onClick={() => handleExportEml(isSingle ? [primary] : messages)}
+            title={isSingle ? '导出 .eml' : `导出当前全部 ${messages.length} 封 (.eml)`}
+          >
             <Download className="h-4 w-4" />
           </ActionBtn>
           <ActionBtn onClick={() => handleDelete(primary)} title={isTrashView ? '彻底删除 (Delete)' : '删除 (Delete)'} danger>
@@ -368,6 +393,7 @@ export const MessageView: React.FC<Props> = ({
                 })
               }
               onDownloadAttachment={handleDownloadAttachment}
+              onExportOne={() => handleExportEml([msg])}
               onOpenLink={(url) => setPendingExternalUrl(url)}
             />
           );
@@ -491,6 +517,7 @@ const EmailCard: React.FC<{
   onLoadImagesOnce: () => void;
   onTrustSender: () => void;
   onDownloadAttachment: (id: string) => void;
+  onExportOne: () => void;
   onOpenLink: (url: string) => void;
 }> = ({
   msg,
@@ -502,6 +529,7 @@ const EmailCard: React.FC<{
   onLoadImagesOnce,
   onTrustSender,
   onDownloadAttachment,
+  onExportOne,
   onOpenLink,
 }) => {
   const [showLinks, setShowLinks] = useState(false);
@@ -537,7 +565,7 @@ const EmailCard: React.FC<{
   return (
     <div
       className={`flex shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200/70 bg-white shadow-sm dark:border-white/[0.07] dark:bg-[#1a1a1e] ${
-        isSingle ? 'min-h-0 flex-1 shrink' : ''
+        isSingle ? 'min-h-full' : ''
       }`}
     >
       {/* Sender Row */}
@@ -574,7 +602,21 @@ const EmailCard: React.FC<{
             </div>
           </div>
         </div>
-        <div className="shrink-0 text-xs text-slate-400">{dateText}</div>
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="text-xs text-slate-400">{dateText}</div>
+          {!isSingle && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onExportOne();
+              }}
+              title="导出这一封 (.eml)"
+              className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-brand-600 dark:hover:bg-slate-800 dark:hover:text-blue-300"
+            >
+              <Download className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {expanded && (
@@ -679,6 +721,77 @@ const EmailCard: React.FC<{
   );
 };
 
+/**
+ * Detect common reply/quote separators (QQ Mail, 163/126, Foxmail, Gmail, Outlook)
+ * and wrap the quoted original message in a distinct collapsible card so users can
+ * tell the new reply from the quoted original at a glance.
+ */
+function formatReplyAndQuote(html: string): string {
+  const quoteCard = (quoteContent: string, headerHint = '引用原文') => {
+    const cleaned = quoteContent.trim();
+    if (!cleaned) return '';
+    return `<details class="sym-quote-card" open><summary class="sym-quote-summary"><span class="sym-quote-badge">原文</span><span class="sym-quote-hint">${escapeHtml(headerHint)}</span><span class="sym-quote-toggle">点击展开 / 收起</span></summary><div class="sym-quote-body">${cleaned}</div></details>`;
+  };
+
+  // 1) Common Chinese / English horizontal reply separators inside HTML or <pre>
+  const sepPatterns: RegExp[] = [
+    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*(?:&nbsp;|\s)*[-—–]{2,}\s*(?:原始邮件|Original Message|转发邮件|Forwarded Message)\s*[-—–]{2,}/i,
+    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*在\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[^<\n]{0,80}写道[:：]/i,
+    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*On\s+[A-Z][a-z]{2},?\s+[^<\n]{4,100}wrote:/i,
+  ];
+
+  for (const re of sepPatterns) {
+    const match = re.exec(html);
+    if (match && match.index > 0) {
+      const replyPart = html.slice(0, match.index).trim();
+      const rawQuote = html.slice(match.index).trim();
+      // Only split when there is actual visible text in the reply part
+      const replyText = replyPart.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
+      if (replyText.length > 0 && rawQuote.length > 0) {
+        // Strip leading empty divider tags / <br> from the quote content
+        const headerHint = /Forwarded|转发邮件/i.test(match[0])
+          ? '转发的原始邮件'
+          : '引用原文';
+        const replyBlock = `<div class="sym-reply-wrap"><div class="sym-reply-label">最新回复</div><div class="sym-reply-content">${replyPart}</div></div>`;
+        // Avoid leaving an unclosed <pre> tag across split boundary
+        const fixReply =
+          /<pre\b/i.test(replyPart) && !/<\/pre>/i.test(replyPart)
+            ? `${replyPart}</pre>`
+            : replyPart;
+        const fixQuote =
+          /<pre\b/i.test(replyPart) && !/<pre\b/i.test(rawQuote) && /<\/pre>/i.test(rawQuote)
+            ? `<pre>${rawQuote}`
+            : rawQuote;
+        return replyBlock.replace(replyPart, fixReply) + quoteCard(fixQuote, headerHint);
+      }
+    }
+  }
+
+  // 2) Gmail quote container (<div class="gmail_quote">)
+  const gmailMatch = /<div\b[^>]*class\s*=\s*["'][^"']*gmail_quote[^"']*["'][^>]*>/i.exec(html);
+  if (gmailMatch && gmailMatch.index > 0) {
+    const replyPart = html.slice(0, gmailMatch.index).trim();
+    const rawQuote = html.slice(gmailMatch.index).trim();
+    const replyText = replyPart.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
+    if (replyText.length > 0 && rawQuote.length > 0) {
+      return `<div class="sym-reply-wrap"><div class="sym-reply-label">最新回复</div><div class="sym-reply-content">${replyPart}</div></div>${quoteCard(rawQuote, '引用原文')}`;
+    }
+  }
+
+  // 3) Top-level <blockquote> reply separator
+  const bqMatch = /<blockquote\b[^>]*>/i.exec(html);
+  if (bqMatch && bqMatch.index > 0) {
+    const replyPart = html.slice(0, bqMatch.index).trim();
+    const rawQuote = html.slice(bqMatch.index).trim();
+    const replyText = replyPart.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
+    if (replyText.length > 0 && rawQuote.length > 0) {
+      return `<div class="sym-reply-wrap"><div class="sym-reply-label">最新回复</div><div class="sym-reply-content">${replyPart}</div></div>${quoteCard(rawQuote, '引用原文')}`;
+    }
+  }
+
+  return html;
+}
+
 const EmailBodyShadow: React.FC<{
   html: string;
   isDark: boolean;
@@ -700,13 +813,206 @@ const EmailBodyShadow: React.FC<{
     const heading = isDark ? '#f8fafc' : '#0f172a';
     const link = isDark ? '#60a5fa' : '#2563eb';
     const codeBg = isDark ? 'rgba(255,255,255,0.08)' : '#f1f5f9';
-    const quoteBorder = isDark ? '#3f3f46' : '#cbd5e1';
+    const borderSoft = isDark ? 'rgba(255,255,255,0.09)' : '#e2e8f0';
+    const replyLabelBg = isDark ? 'rgba(59,130,246,0.18)' : '#eff6ff';
+    const replyLabelFg = isDark ? '#93c5fd' : '#1d4ed8';
+    const quoteBg = isDark ? 'rgba(255,255,255,0.035)' : '#f8fafc';
+    const quoteHeaderBg = isDark ? 'rgba(255,255,255,0.055)' : '#f1f5f9';
+    const quoteBorder = isDark ? 'rgba(148,163,184,0.35)' : '#cbd5e1';
+    const quoteAccent = isDark ? '#64748b' : '#94a3b8';
     const quoteFg = isDark ? '#a1a1aa' : '#64748b';
+    const badgeBg = isDark ? 'rgba(148,163,184,0.2)' : '#e2e8f0';
+    const badgeFg = isDark ? '#cbd5e1' : '#475569';
 
-    shadow.innerHTML = `<style>:host{display:block;width:100%;}.sym-body{margin:0;padding:4px 2px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;overflow-x:auto;}.sym-body h1,.sym-body h2,.sym-body h3,.sym-body h4{color:${heading};}.sym-body img{max-width:100%;height:auto;}.sym-body img[data-blocked-tracker]{display:none !important;}.sym-body a{color:${link};text-decoration:underline;cursor:pointer;}.sym-body code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}.sym-body pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}.sym-body blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style><div class="sym-body">${html}</div>`;
+    const formattedHtml = formatReplyAndQuote(html);
+
+    shadow.innerHTML = `<style>
+      :host { display: block; width: 100%; }
+      .sym-body {
+        margin: 0;
+        padding: 8px 4px 12px;
+        background: ${bg};
+        color: ${fg};
+        font-family: 'Segoe UI Variable Text', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+        font-size: 14px;
+        line-height: 1.78;
+        letter-spacing: 0.01em;
+        word-break: break-word;
+        overflow-x: auto;
+        user-select: text !important;
+        -webkit-user-select: text !important;
+      }
+      .sym-body * {
+        user-select: text !important;
+        -webkit-user-select: text !important;
+      }
+      .sym-body p { margin: 0.55em 0; }
+      .sym-body h1, .sym-body h2, .sym-body h3, .sym-body h4 {
+        color: ${heading};
+        font-weight: 650;
+        line-height: 1.4;
+        margin: 0.9em 0 0.45em;
+      }
+      .sym-body img {
+        max-width: 100%;
+        height: auto;
+        border-radius: 10px;
+      }
+      .sym-body img[data-blocked-tracker] { display: none !important; }
+      .sym-body a {
+        color: ${link};
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        cursor: pointer;
+      }
+      .sym-body a:hover { opacity: 0.82; }
+      .sym-body hr {
+        border: 0;
+        border-top: 1px solid ${borderSoft};
+        margin: 14px 0;
+      }
+      .sym-body code {
+        background: ${codeBg};
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+        font-size: 12.5px;
+      }
+      .sym-body pre {
+        white-space: pre-wrap;
+        font-family: inherit;
+        background: transparent;
+        margin: 0.4em 0;
+        padding: 0;
+        line-height: 1.78;
+      }
+      .sym-body table {
+        max-width: 100%;
+        border-collapse: collapse;
+      }
+      .sym-body blockquote {
+        margin: 10px 0;
+        padding: 10px 14px;
+        border-left: 3px solid ${quoteAccent};
+        border-radius: 0 10px 10px 0;
+        background: ${quoteBg};
+        color: ${quoteFg};
+        font-size: 13px;
+        line-height: 1.65;
+      }
+      /* Reply vs Quoted Original clear visual separation */
+      .sym-reply-wrap {
+        margin-bottom: 14px;
+      }
+      .sym-reply-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        margin-bottom: 8px;
+        padding: 2px 8px;
+        border-radius: 9999px;
+        background: ${replyLabelBg};
+        color: ${replyLabelFg};
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .sym-reply-content {
+        color: ${heading};
+        font-size: 14.5px;
+        line-height: 1.82;
+      }
+      .sym-quote-card {
+        margin-top: 14px;
+        border: 1px solid ${borderSoft};
+        border-left: 3px solid ${quoteBorder};
+        border-radius: 12px;
+        background: ${quoteBg};
+        overflow: hidden;
+      }
+      .sym-quote-summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        background: ${quoteHeaderBg};
+        color: ${quoteFg};
+        font-size: 12px;
+        cursor: pointer;
+        user-select: none;
+        list-style: none;
+      }
+      .sym-quote-summary::-webkit-details-marker { display: none; }
+      .sym-quote-summary:hover { filter: brightness(0.97); }
+      .sym-quote-badge {
+        display: inline-block;
+        padding: 1px 6px;
+        border-radius: 6px;
+        background: ${badgeBg};
+        color: ${badgeFg};
+        font-size: 10.5px;
+        font-weight: 600;
+      }
+      .sym-quote-hint {
+        font-weight: 500;
+      }
+      .sym-quote-toggle {
+        margin-left: auto;
+        font-size: 11px;
+        opacity: 0.72;
+      }
+      .sym-quote-body {
+        padding: 10px 14px 12px;
+        color: ${quoteFg};
+        font-size: 13px;
+        line-height: 1.68;
+        border-top: 1px solid ${borderSoft};
+      }
+      .sym-quote-body blockquote {
+        margin: 8px 0 0;
+        border-left-color: ${quoteBorder};
+      }
+    </style><div class="sym-body">${formattedHtml}</div>`;
 
     // Defensive cleanup: remove any unexpected script tags if present
     shadow.querySelectorAll('script').forEach((el) => el.remove());
+
+    // In dark mode, brighten unreadable dark inline text colors when sitting on a dark/transparent background
+    if (isDark) {
+      const parseRgb = (css: string): [number, number, number, number] | null => {
+        const m = css.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+        if (!m) return null;
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+      };
+      const luminance = ([r, g, b]: [number, number, number, number]) => 0.299 * r + 0.587 * g + 0.114 * b;
+      const effectiveBgIsLight = (node: HTMLElement): boolean => {
+        let cur: HTMLElement | null = node;
+        while (cur) {
+          const parsed = parseRgb(window.getComputedStyle(cur).backgroundColor);
+          if (parsed && parsed[3] > 0.2) {
+            return luminance(parsed) > 150;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
+      const container = shadow.querySelector('.sym-body');
+      if (container) {
+        container.querySelectorAll('*').forEach((node) => {
+          const el = node as HTMLElement;
+          if (!el.style) return;
+          const computed = window.getComputedStyle(el);
+          const fg = parseRgb(computed.color);
+          if (!fg) return;
+          const isDarkText = luminance(fg) < 125;
+          if (isDarkText && !effectiveBgIsLight(el)) {
+            const isLink = el.tagName === 'A';
+            el.style.setProperty('color', isLink ? '#60a5fa' : '#e5e7eb', 'important');
+          }
+        });
+      }
+    }
 
     const handleClick = (e: Event) => {
       const target = e.target as HTMLElement | null;
@@ -721,9 +1027,21 @@ const EmailBodyShadow: React.FC<{
       }
     };
 
+    const handleCopy = (e: ClipboardEvent) => {
+      const getSel = (shadow as ShadowRoot & { getSelection?: () => Selection | null }).getSelection;
+      const sel = getSel ? getSel.call(shadow) : window.getSelection();
+      const text = sel?.toString() ?? '';
+      if (text && e.clipboardData) {
+        e.clipboardData.setData('text/plain', text);
+        e.preventDefault();
+      }
+    };
+
     shadow.addEventListener('click', handleClick);
+    shadow.addEventListener('copy', handleCopy as EventListener);
     return () => {
       shadow.removeEventListener('click', handleClick);
+      shadow.removeEventListener('copy', handleCopy as EventListener);
     };
   }, [html, isDark]);
 

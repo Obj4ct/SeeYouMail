@@ -8,7 +8,7 @@ use seeyoumail_core::blobs::BlobStore;
 use seeyoumail_core::db;
 use seeyoumail_core::oauth::OAuthTokenBundle;
 use seeyoumail_core::otp::OtpExtractor;
-use seeyoumail_platform::{spawn_ui_process, CredentialStore, Notifier, StoragePaths};
+use seeyoumail_platform::{spawn_ui_process, CredentialStore, Notifier, StoragePaths, TrayHandle};
 use seeyoumail_proto::{events, AppConfig, DbChangedEvent, RpcPacket};
 use tokio::sync::{broadcast, Notify};
 
@@ -35,6 +35,7 @@ pub struct DaemonState {
     pub otp: OtpExtractor,
     pub event_tx: broadcast::Sender<RpcPacket>,
     pub notifier: Mutex<Option<Arc<Notifier>>>,
+    pub tray: Mutex<Option<Arc<TrayHandle>>>,
     pub ui_clients: AtomicUsize,
     pub active_idle_count: AtomicUsize,
     pub last_activity_unix: AtomicI64,
@@ -65,6 +66,7 @@ impl DaemonState {
             otp,
             event_tx,
             notifier: Mutex::new(None),
+            tray: Mutex::new(None),
             ui_clients: AtomicUsize::new(0),
             active_idle_count: AtomicUsize::new(0),
             last_activity_unix: AtomicI64::new(db::now_unix()),
@@ -79,6 +81,19 @@ impl DaemonState {
     pub fn set_notifier(&self, notifier: Arc<Notifier>) {
         if let Ok(mut guard) = self.notifier.lock() {
             *guard = Some(notifier);
+        }
+    }
+
+    pub fn set_tray(&self, tray: Arc<TrayHandle>) {
+        if let Ok(mut guard) = self.tray.lock() {
+            *guard = Some(tray);
+        }
+    }
+
+    pub fn refresh_tray_unread(&self) {
+        let tray = self.tray.lock().ok().and_then(|g| g.clone());
+        if let Some(t) = tray {
+            t.set_unread_count(self.unread_total());
         }
     }
 
@@ -106,6 +121,9 @@ impl DaemonState {
     }
 
     pub fn notify_db_changed(&self, tables: &[&str], account_id: Option<String>) {
+        if tables.iter().any(|t| *t == "messages" || *t == "folders") {
+            self.refresh_tray_unread();
+        }
         let ev = RpcPacket::event(
             events::DB_CHANGED,
             serde_json::to_value(DbChangedEvent {

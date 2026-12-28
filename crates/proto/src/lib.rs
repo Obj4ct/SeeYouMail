@@ -301,7 +301,7 @@ pub struct AppConfig {
     pub last_update_check_at: i64,
     pub sidebar_width: u32,
     pub list_width: u32,
-    pub update_repo: String,             // e.g. "SeeYouMail/SeeYouMail"
+    pub update_repo: String,             // e.g. "Obj4ct/SeeYouMail"
     pub sync_delete_remote: bool,        // sync permanent deletes to IMAP server (\Deleted + EXPUNGE)
     pub sync_drafts_remote: bool,        // append saved drafts to remote IMAP Drafts folder
 }
@@ -322,7 +322,7 @@ impl Default for AppConfig {
             last_update_check_at: 0,
             sidebar_width: 220,
             list_width: 340,
-            update_repo: "SeeYouMail/SeeYouMail".to_string(),
+            update_repo: "Obj4ct/SeeYouMail".to_string(),
             sync_delete_remote: false,
             sync_drafts_remote: false,
         }

@@ -2,6 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Paperclip, Send, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
 import { daemonCall, formatBytes, pickFiles, type PickedFile } from '../api';
+import {
+  loadSavedContacts,
+  RecipientInput,
+  saveSavedContacts,
+  type SavedContact,
+} from './RecipientInput';
 
 const SMTP_SOFT_LIMIT_BYTES = 25 * 1024 * 1024; // 25 MiB raw (~33 MiB after Base64)
 
@@ -29,8 +35,9 @@ export const ComposeModal: React.FC<Props> = ({
   onToast,
 }) => {
   const [accountId, setAccountId] = useState('');
-  const [to, setTo] = useState('');
-  const [cc, setCc] = useState('');
+  const [toList, setToList] = useState<string[]>([]);
+  const [ccList, setCcList] = useState<string[]>([]);
+  const [savedContacts, setSavedContacts] = useState<SavedContact[]>(() => loadSavedContacts());
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<PickedFile[]>([]);
@@ -39,28 +46,48 @@ export const ComposeModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open) return;
+    setSavedContacts(loadSavedContacts());
     setSaveDraftRemote(syncDraftsRemote);
     const defaultAcc = accounts.find((a) => a.enabled)?.id ?? accounts[0]?.id ?? '';
     setAccountId(replyTo?.account_id || defaultAcc);
 
     if (replyTo && mode === 'reply') {
-      setTo(replyTo.from_addr);
-      setCc('');
+      setToList(replyTo.from_addr ? [replyTo.from_addr] : []);
+      setCcList([]);
       setSubject(replyTo.subject.startsWith('Re:') ? replyTo.subject : `Re: ${replyTo.subject}`);
       setBody(`\n\n--- 原邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1000)}`);
     } else if (replyTo && mode === 'forward') {
-      setTo('');
-      setCc('');
+      setToList([]);
+      setCcList([]);
       setSubject(replyTo.subject.startsWith('Fwd:') ? replyTo.subject : `Fwd: ${replyTo.subject}`);
       setBody(`\n\n--- 转发邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1500)}`);
     } else {
-      setTo('');
-      setCc('');
+      setToList([]);
+      setCcList([]);
       setSubject('');
       setBody('');
     }
     setAttachments([]);
   }, [open, replyTo, mode, accounts, syncDraftsRemote]);
+
+  const handleSaveContact = (email: string, note: string) => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) return;
+    setSavedContacts((prev) => {
+      const next = prev.filter((c) => c.email.toLowerCase() !== cleanEmail.toLowerCase());
+      next.unshift({ email: cleanEmail, note: note.trim(), updatedAt: Date.now() });
+      saveSavedContacts(next);
+      return next;
+    });
+  };
+
+  const handleDeleteContact = (email: string) => {
+    setSavedContacts((prev) => {
+      const next = prev.filter((c) => c.email.toLowerCase() !== email.toLowerCase());
+      saveSavedContacts(next);
+      return next;
+    });
+  };
 
   if (!open) return null;
 
@@ -84,19 +111,13 @@ export const ComposeModal: React.FC<Props> = ({
     setAttachments((prev) => prev.filter((a) => a.path !== path));
   };
 
-  const parseList = (raw: string) =>
-    raw
-      .split(/[,;，；\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
   const handleSaveDraft = async () => {
     if (!accountId) return;
     try {
       await daemonCall('draft.save', {
         account_id: accountId,
-        to: parseList(to),
-        cc: parseList(cc),
+        to: toList,
+        cc: ccList,
         bcc: [],
         subject,
         html_body: `<p>${body.replace(/\n/g, '<br/>')}</p>`,
@@ -119,13 +140,13 @@ export const ComposeModal: React.FC<Props> = ({
   };
 
   const handleSend = async () => {
-    const recipients = parseList(to);
+    const recipients = toList;
     if (!accountId) {
       onToast('请先添加一个可用邮箱账号');
       return;
     }
     if (recipients.length === 0) {
-      onToast('请填写收件人邮箱地址');
+      onToast('请添加至少一个收件人邮箱地址');
       return;
     }
     setSending(true);
@@ -134,7 +155,7 @@ export const ComposeModal: React.FC<Props> = ({
         account_id: accountId,
         draft_id: null,
         to: recipients,
-        cc: parseList(cc),
+        cc: ccList,
         bcc: [],
         subject: subject || '(无主题)',
         html_body: `<div style="font-family:system-ui,'Microsoft YaHei UI',sans-serif;line-height:1.6;">${body
@@ -189,22 +210,28 @@ export const ComposeModal: React.FC<Props> = ({
               ))}
             </select>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="w-14 text-xs text-slate-400">收件人</span>
-            <input
-              value={to}
-              onChange={(e) => setTo(e.target.value)}
-              placeholder="name@example.com，多个用逗号分隔"
-              className="flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1 text-sm outline-none focus:border-slate-200 dark:focus:border-slate-700"
+          <div className="flex items-start gap-3">
+            <span className="mt-2 w-14 shrink-0 text-xs text-slate-400">收件人</span>
+            <RecipientInput
+              values={toList}
+              onChange={setToList}
+              contacts={savedContacts}
+              onSaveContact={handleSaveContact}
+              onDeleteContact={handleDeleteContact}
+              placeholder="输入邮箱或搜索备注，回车 / + 添加"
+              onToast={onToast}
             />
           </div>
-          <div className="flex items-center gap-3">
-            <span className="w-14 text-xs text-slate-400">抄送</span>
-            <input
-              value={cc}
-              onChange={(e) => setCc(e.target.value)}
-              placeholder="可选"
-              className="flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1 text-sm outline-none focus:border-slate-200 dark:focus:border-slate-700"
+          <div className="flex items-start gap-3">
+            <span className="mt-2 w-14 shrink-0 text-xs text-slate-400">抄送</span>
+            <RecipientInput
+              values={ccList}
+              onChange={setCcList}
+              contacts={savedContacts}
+              onSaveContact={handleSaveContact}
+              onDeleteContact={handleDeleteContact}
+              placeholder="可选：输入邮箱或搜索备注"
+              onToast={onToast}
             />
           </div>
           <div className="flex items-center gap-3">

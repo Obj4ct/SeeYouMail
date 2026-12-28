@@ -29,7 +29,7 @@ const defaultConfig: AppConfig = {
   last_update_check_at: 0,
   sidebar_width: 220,
   list_width: 340,
-  update_repo: 'SeeYouMail/SeeYouMail',
+  update_repo: 'Obj4ct/SeeYouMail',
   sync_delete_remote: false,
   sync_drafts_remote: false,
 };

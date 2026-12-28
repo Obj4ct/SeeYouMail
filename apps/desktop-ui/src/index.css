@@ -276,6 +276,29 @@
   animation: toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.glass-tooltip {
+  background: rgba(17, 19, 24, 0.9);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24);
+}
+.dark .glass-tooltip {
+  background: rgba(244, 244, 246, 0.94);
+  color: #111318;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+@keyframes tooltip-in {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+.tooltip-enter {
+  animation: tooltip-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 .nav-active-pill {
   background: var(--nav-active-bg);
   color: var(--nav-active-fg);
