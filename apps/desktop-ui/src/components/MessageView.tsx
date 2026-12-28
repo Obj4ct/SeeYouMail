@@ -6,7 +6,9 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Forward,
+  Link2,
   Paperclip,
   Reply,
   ReplyAll,
@@ -20,10 +22,84 @@ import {
   copyText,
   daemonCall,
   formatBytes,
+  openExternalUrl,
   openLocalFile,
   pickFolder,
   revealInExplorer,
 } from '../api';
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeAttr(text: string): string {
+  return escapeHtml(text);
+}
+
+const URL_REGEX = /https?:\/\/[^\s<>"'，。；：、！？（）【】《》“”‘’]+/gi;
+
+function trimTrailingUrlPunct(raw: string): { url: string; trailing: string } {
+  let url = raw;
+  let trailing = '';
+  while (url.length > 0 && /[.,;:!?)\]}]/.test(url[url.length - 1])) {
+    trailing = url[url.length - 1] + trailing;
+    url = url.slice(0, -1);
+  }
+  return { url, trailing };
+}
+
+function linkifyPlainSegment(segment: string): string {
+  return segment.replace(URL_REGEX, (match) => {
+    const { url, trailing } = trimTrailingUrlPunct(match);
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+      return match;
+    }
+    const safeHref = escapeAttr(url);
+    return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${trailing}`;
+  });
+}
+
+/**
+ * Convert bare http/https URLs outside of existing <a> tags into clickable hyperlinks.
+ */
+function linkifyEmailHtml(html: string): string {
+  const parts = html.split(/(<[^>]+>)/g);
+  let insideAnchor = false;
+  return parts
+    .map((part) => {
+      if (part.startsWith('<')) {
+        if (/^<a\b/i.test(part)) {
+          insideAnchor = true;
+          if (!/\btarget\s*=/i.test(part)) {
+            return part.replace(/>$/, ' target="_blank" rel="noopener noreferrer">');
+          }
+        } else if (/^<\/a\s*>/i.test(part)) {
+          insideAnchor = false;
+        }
+        return part;
+      }
+      if (insideAnchor) return part;
+      return linkifyPlainSegment(part);
+    })
+    .join('');
+}
+
+function extractHttpLinks(html: string): string[] {
+  const found = new Set<string>();
+  const hrefRe = /<a\b[^>]*\bhref\s*=\s*(?:"(https?:\/\/[^"]+)"|'(https?:\/\/[^']+)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrefRe.exec(html)) !== null) {
+    const raw = (m[1] || m[2] || '').replace(/&amp;/g, '&').trim();
+    if (raw) found.add(raw);
+    if (found.size >= 40) break;
+  }
+  return Array.from(found);
+}
 
 interface Props {
   messages: MessageDetail[];
@@ -47,6 +123,12 @@ export const MessageView: React.FC<Props> = ({
   const [allowOnceIds, setAllowOnceIds] = useState<Set<string>>(new Set());
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
+  const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null);
+  const [pendingImageAction, setPendingImageAction] = useState<{
+    mode: 'once' | 'trust';
+    messageId: string;
+    fromAddr: string;
+  } | null>(null);
 
   const isSingle = messages.length === 1;
   const primary = messages[0];
@@ -80,13 +162,14 @@ export const MessageView: React.FC<Props> = ({
     setTimeout(() => setCopiedOtp(null), 1800);
   };
 
-  const handleTrustSender = async (fromAddr: string) => {
+  const handleTrustSender = async (messageId: string, fromAddr: string) => {
     try {
       await daemonCall('sender.trust', {
         match_type: 'email',
         match_value: fromAddr,
         trust: true,
       });
+      setAllowOnceIds((prev) => new Set(prev).add(messageId));
       onToast(`已始终信任发件人：${fromAddr}`);
       onRefresh();
     } catch (e) {
@@ -271,14 +354,129 @@ export const MessageView: React.FC<Props> = ({
               onToggleExpand={() => toggleExpand(msg.id)}
               allowOnce={allowOnce}
               onLoadImagesOnce={() =>
-                setAllowOnceIds((prev) => new Set(prev).add(msg.id))
+                setPendingImageAction({
+                  mode: 'once',
+                  messageId: msg.id,
+                  fromAddr: msg.from_addr,
+                })
               }
-              onTrustSender={() => handleTrustSender(msg.from_addr)}
+              onTrustSender={() =>
+                setPendingImageAction({
+                  mode: 'trust',
+                  messageId: msg.id,
+                  fromAddr: msg.from_addr,
+                })
+              }
               onDownloadAttachment={handleDownloadAttachment}
+              onOpenLink={(url) => setPendingExternalUrl(url)}
             />
           );
         })}
       </div>
+
+      {/* Remote image safety disclaimer confirmation dialog */}
+      {pendingImageAction && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md overflow-hidden rounded-2xl glass-modal p-5">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400">
+                <ShieldAlert className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {pendingImageAction.mode === 'trust'
+                    ? '确认始终信任此发件人并加载图片？'
+                    : '确认加载远程图片？'}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+                  本软件不对外部图片安全负责，请保护隐私。加载远程图片可能会向发件人服务器发送您的 IP 地址和访问时间。
+                </p>
+                <div className="mt-2.5 truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                  {pendingImageAction.fromAddr}
+                </div>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                onClick={() => setPendingImageAction(null)}
+                className="rounded-lg px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                onClick={async () => {
+                  const action = pendingImageAction;
+                  setPendingImageAction(null);
+                  if (action.mode === 'once') {
+                    setAllowOnceIds((prev) => new Set(prev).add(action.messageId));
+                  } else {
+                    await handleTrustSender(action.messageId, action.fromAddr);
+                  }
+                }}
+                className="rounded-lg bg-brand-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-700"
+              >
+                {pendingImageAction.mode === 'trust' ? '确认信任并加载' : '确认加载'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* External link safety disclaimer confirmation dialog */}
+      {pendingExternalUrl && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md overflow-hidden rounded-2xl glass-modal p-5">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400">
+                <ShieldAlert className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  即将打开外部链接
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+                  本软件不对链接安全负责，请保护隐私，确认网址可信后再继续访问。
+                </p>
+                <div className="mt-2.5 max-h-24 overflow-y-auto break-all rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                  {pendingExternalUrl}
+                </div>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                onClick={async () => {
+                  await copyText(pendingExternalUrl);
+                  onToast('已复制链接');
+                }}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                复制链接
+              </button>
+              <button
+                onClick={() => setPendingExternalUrl(null)}
+                className="rounded-lg px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                onClick={async () => {
+                  const target = pendingExternalUrl;
+                  setPendingExternalUrl(null);
+                  try {
+                    await openExternalUrl(target);
+                  } catch (e) {
+                    onToast(`打开链接失败：${String(e)}`);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-700"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                确认打开
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -293,6 +491,7 @@ const EmailCard: React.FC<{
   onLoadImagesOnce: () => void;
   onTrustSender: () => void;
   onDownloadAttachment: (id: string) => void;
+  onOpenLink: (url: string) => void;
 }> = ({
   msg,
   isDark,
@@ -303,15 +502,27 @@ const EmailCard: React.FC<{
   onLoadImagesOnce,
   onTrustSender,
   onDownloadAttachment,
+  onOpenLink,
 }) => {
+  const [showLinks, setShowLinks] = useState(false);
   const hasBlockedImages = msg.html_sanitized.includes('data-blocked-src=');
   const hasBlockedTrackers = msg.html_sanitized.includes('data-blocked-tracker=');
+  const allowRemoteImages = allowOnce || msg.sender_trusted;
+
+  const linkifiedHtml = useMemo(() => {
+    const baseHtml = msg.html_sanitized
+      ? msg.html_sanitized
+      : `<pre>${escapeHtml(msg.text_plain)}</pre>`;
+    return linkifyEmailHtml(baseHtml);
+  }, [msg.html_sanitized, msg.text_plain]);
+
+  const extractedLinks = useMemo(() => extractHttpLinks(linkifiedHtml), [linkifiedHtml]);
 
   const srcDoc = useMemo(() => {
-    const html = allowOnce
-      ? msg.html_sanitized.replace(/data-blocked-src=/g, 'src=')
-      : msg.html_sanitized;
-    const csp = allowOnce
+    const html = allowRemoteImages
+      ? linkifiedHtml.replace(/data-blocked-src=/g, 'src=')
+      : linkifiedHtml;
+    const csp = allowRemoteImages
       ? "default-src 'none'; img-src https: http: data: cid: blob:; style-src 'unsafe-inline';"
       : "default-src 'none'; img-src data: cid: blob:; style-src 'unsafe-inline';";
     const bg = isDark ? '#1a1a1e' : '#ffffff';
@@ -321,8 +532,8 @@ const EmailCard: React.FC<{
     const codeBg = isDark ? 'rgba(255,255,255,0.08)' : '#f1f5f9';
     const quoteBorder = isDark ? '#3f3f46' : '#cbd5e1';
     const quoteFg = isDark ? '#a1a1aa' : '#64748b';
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:14px 6px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;}h1,h2,h3,h4{color:${heading};}img{max-width:100%;height:auto;}img[data-blocked-tracker]{display:none !important;}a{color:${link};}code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style></head><body>${html || `<pre>${msg.text_plain}</pre>`}</body></html>`;
-  }, [msg.html_sanitized, msg.text_plain, allowOnce, isDark]);
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:14px 6px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;}h1,h2,h3,h4{color:${heading};}img{max-width:100%;height:auto;}img[data-blocked-tracker]{display:none !important;}a{color:${link};text-decoration:underline;cursor:pointer;}code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style></head><body>${html}</body></html>`;
+  }, [linkifiedHtml, allowRemoteImages, isDark]);
 
   const dateText = new Date(msg.sent_at * 1000).toLocaleString('zh-CN', {
     year: 'numeric',
@@ -386,10 +597,10 @@ const EmailCard: React.FC<{
                 <ShieldAlert className="h-4 w-4 shrink-0" />
                 <span>
                   {hasBlockedImages && hasBlockedTrackers
-                    ? '已拦截远程图片与潜在追踪像素，零外网静默请求'
+                    ? '已拦截远程图片与潜在追踪像素；本软件不对外部图片安全负责，请保护隐私'
                     : hasBlockedTrackers
-                      ? '已拦截 1 个追踪像素（出于隐私保护，加载图片不会放行追踪器）'
-                      : '已拦截远程图片，零外网静默请求'}
+                      ? '已拦截追踪像素（出于隐私保护，加载图片不会放行追踪器）'
+                      : '已拦截远程图片；本软件不对外部图片安全负责，请保护隐私'}
                 </span>
               </div>
               {hasBlockedImages && (
@@ -406,6 +617,39 @@ const EmailCard: React.FC<{
                   >
                     始终信任此发件人
                   </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* External link safety disclaimer banner & quick open list */}
+          {extractedLinks.length > 0 && (
+            <div className="border-b border-slate-100 bg-slate-50/80 px-4 py-2 text-[11px] dark:border-slate-800/80 dark:bg-white/[0.03]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                  <Link2 className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <span>本软件不对链接安全负责，请保护隐私，谨慎访问邮件内外部链接。</span>
+                </div>
+                <button
+                  onClick={() => setShowLinks((v) => !v)}
+                  className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-brand-600 transition hover:bg-brand-50 dark:border-slate-700 dark:bg-slate-800 dark:text-blue-300 dark:hover:bg-slate-700"
+                >
+                  {showLinks ? '收起链接' : `打开链接 (${extractedLinks.length})`}
+                </button>
+              </div>
+              {showLinks && (
+                <div className="mt-2 max-h-36 space-y-1 overflow-y-auto pr-1">
+                  {extractedLinks.map((url) => (
+                    <button
+                      key={url}
+                      onClick={() => onOpenLink(url)}
+                      title={url}
+                      className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-mono text-[11px] text-brand-600 transition hover:bg-brand-50 dark:text-blue-300 dark:hover:bg-white/10"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{url}</span>
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
