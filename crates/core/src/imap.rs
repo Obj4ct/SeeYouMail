@@ -370,6 +370,22 @@ pub async fn update_remote_flag(
     Ok(())
 }
 
+/// Permanently delete a remote message via `STORE +FLAGS.SILENT (\Deleted)` + `EXPUNGE`.
+pub async fn delete_remote_message(
+    session: &mut TlsImapSession,
+    folder_name: &str,
+    uid: u32,
+) -> Result<()> {
+    update_remote_flag(session, folder_name, uid, "\\Deleted", true).await?;
+    let expunge_stream = session
+        .expunge()
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP EXPUNGE 失败: {e}")))?;
+    futures::pin_mut!(expunge_stream);
+    while let Some(_) = expunge_stream.next().await {}
+    Ok(())
+}
+
 /// Append a sent RFC 5322 message to the remote Sent folder (skipped automatically for Gmail/QQ/Outlook).
 pub async fn append_sent_message(
     session: &mut TlsImapSession,

@@ -97,6 +97,14 @@ powershell -ExecutionPolicy Bypass -File packaging/portable/build-portable.ps1
 
 ---
 
+## Contributing
+
+Issues and Pull Requests are welcome.
+
+If you find this project helpful, please give it a Star!
+
+---
+
 ## 📄 License & Copyright
 
 Copyright © 2026 **素曜 (Suyao)**. All rights reserved.
@@ -104,3 +112,11 @@ Copyright © 2026 **素曜 (Suyao)**. All rights reserved.
 Licensed under the **[Apache License 2.0](LICENSE)**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
 Redistribution or derivative works must retain the copyright attribution (**素曜 / Suyao**) and the `NOTICE` file, and may not use the official "SeeYouMail / 思邮" brand name as the product title without prior authorization.
+
+---
+
+## Support the Author
+
+| WeChat | Alipay |
+| :---: | :---: |
+| <img src="assets/donation/reward-wx.png" alt="WeChat Tip QR" width="216"> | <img src="assets/donation/reward-alipay.jpg" alt="Alipay Tip QR" width="196"> |

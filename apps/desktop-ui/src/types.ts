@@ -17,6 +17,7 @@ export interface AppConfig {
   sidebar_width: number;
   list_width: number;
   update_repo: string;
+  sync_delete_remote: boolean;
 }
 
 export interface ProviderPreset {

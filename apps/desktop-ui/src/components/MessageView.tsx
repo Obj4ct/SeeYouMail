@@ -26,6 +26,7 @@ import {
 interface Props {
   messages: MessageDetail[];
   isDark: boolean;
+  isTrashView?: boolean;
   onReply: (msg: MessageDetail, mode: 'reply' | 'replyAll' | 'forward') => void;
   onRefresh: () => void;
   onToast: (text: string) => void;
@@ -34,6 +35,7 @@ interface Props {
 export const MessageView: React.FC<Props> = ({
   messages,
   isDark,
+  isTrashView = false,
   onReply,
   onRefresh,
   onToast,
@@ -92,11 +94,15 @@ export const MessageView: React.FC<Props> = ({
 
   const handleDelete = async (msg: MessageDetail) => {
     try {
+      if (isTrashView) {
+        const ok = window.confirm('确定要彻底删除这封邮件吗？此操作无法撤销。');
+        if (!ok) return;
+      }
       await daemonCall('message.delete', {
         message_ids: [msg.id],
-        permanent: false,
+        permanent: isTrashView,
       });
-      onToast('已移至已删除');
+      onToast(isTrashView ? '已彻底删除该邮件' : '已移至已删除');
       onRefresh();
     } catch (e) {
       onToast(`操作失败：${String(e)}`);
@@ -208,7 +214,7 @@ export const MessageView: React.FC<Props> = ({
           <ActionBtn onClick={() => handleExportEml(primary)} title="导出 .eml">
             <Download className="h-4 w-4" />
           </ActionBtn>
-          <ActionBtn onClick={() => handleDelete(primary)} title="删除 (Delete)" danger>
+          <ActionBtn onClick={() => handleDelete(primary)} title={isTrashView ? '彻底删除 (Delete)' : '删除 (Delete)'} danger>
             <Trash2 className="h-4 w-4" />
           </ActionBtn>
         </div>

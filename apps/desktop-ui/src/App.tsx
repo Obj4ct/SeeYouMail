@@ -7,6 +7,8 @@ import {
   Layers,
   List,
   Minus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Paperclip,
   PenSquare,
   Plus,
@@ -64,6 +66,10 @@ export default function App() {
     const raw = Number(localStorage.getItem('seeyoumail.glassIntensity'));
     return Number.isFinite(raw) && raw >= 0 && raw <= 100 ? raw : 65;
   });
+  const [floatingRail, setFloatingRail] = useState<boolean>(() => {
+    return localStorage.getItem('seeyoumail.floatingRail') === 'true';
+  });
+  const [railHovered, setRailHovered] = useState(false);
   const [dataDir, setDataDir] = useState('');
   const [portable, setPortable] = useState(false);
   const [providers, setProviders] = useState<ProviderPreset[]>([]);
@@ -123,6 +129,10 @@ export default function App() {
   }, [glassIntensity, glassStyle, config?.theme]);
 
   const [isDark, setIsDark] = useState(false);
+
+  useEffect(() => {
+    localStorage.setItem('seeyoumail.floatingRail', String(floatingRail));
+  }, [floatingRail]);
 
   // Theme application
   useEffect(() => {
@@ -396,6 +406,24 @@ export default function App() {
     daemonCall('config.update', next).catch(() => {});
   };
 
+  const handleEmptyTrash = async () => {
+    if (messages.length === 0) return;
+    const ok = window.confirm(`确定要彻底清空「已删除」中的 ${messages.length} 封邮件吗？此操作无法撤销。`);
+    if (!ok) return;
+    try {
+      await daemonCall('message.delete', {
+        message_ids: messages.map((m) => m.id),
+        permanent: true,
+      });
+      setSelectedId(null);
+      setThreadDetails([]);
+      showToast('已清空「已删除」邮件');
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`清空失败：${String(e)}`);
+    }
+  };
+
   const triggerSync = async () => {
     setSyncing(true);
     try {
@@ -407,6 +435,8 @@ export default function App() {
       setTimeout(() => setSyncing(false), 1200);
     }
   };
+
+  const sidebarCollapsed = floatingRail && !railHovered;
 
   return (
     <div className="lg-root flex h-screen w-screen flex-col overflow-hidden text-slate-900 dark:text-slate-100">
@@ -443,49 +473,75 @@ export default function App() {
         </div>
       </div>
       <div className="relative z-10 flex min-h-0 flex-1 gap-2.5 px-2.5 pb-2.5">
-      {/* 1. Left Frosted Glass Navigation Sidebar */}
-      <aside className="glass-sidebar relative z-10 flex w-[216px] shrink-0 flex-col overflow-hidden rounded-2xl">
-        <div className="flex items-center justify-between px-4 pb-3 pt-4">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-sky-500 text-xs font-bold text-white shadow-sm">
+      {/* 1. Left Frosted Glass Navigation Sidebar (Single DOM smooth hover-expand) */}
+      <div className={`relative shrink-0 transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${floatingRail ? 'w-[62px]' : 'w-[216px]'}`}>
+      <aside
+        onMouseEnter={() => floatingRail && setRailHovered(true)}
+        onMouseLeave={() => floatingRail && setRailHovered(false)}
+        className={`glass-sidebar flex h-full flex-col overflow-hidden rounded-2xl transition-[width,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          floatingRail
+            ? railHovered
+              ? 'absolute inset-y-0 left-0 z-40 w-[216px] shadow-2xl'
+              : 'relative z-10 w-[62px]'
+            : 'relative z-10 w-[216px]'
+        }`}
+      >
+        <div className="flex w-[216px] items-center justify-between px-3.5 pb-3 pt-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-xs font-bold text-white shadow-sm">
               思
             </div>
-            <div>
+            <div className={`whitespace-nowrap transition-opacity duration-200 ${sidebarCollapsed ? 'opacity-0' : 'opacity-100 delay-75'}`}>
               <div className="text-sm font-bold leading-none tracking-tight">SeeYouMail</div>
               <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
                 后台常驻 ≤ 5 MB
               </div>
             </div>
           </div>
-          <button
-            onClick={triggerSync}
-            title="立即同步"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-black/5 dark:hover:bg-white/10"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin text-brand-600' : ''}`} />
-          </button>
+          <div className={`flex items-center gap-0.5 transition-opacity duration-150 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-100'}`}>
+            <button
+              onClick={triggerSync}
+              title="立即同步"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin text-brand-600' : ''}`} />
+            </button>
+            <button
+              onClick={() => setFloatingRail((v) => !v)}
+              title={floatingRail ? '固定展开侧边栏' : '切换为悬浮菜单栏'}
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              {floatingRail ? <PanelLeftOpen className="h-3.5 w-3.5" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
+            </button>
+          </div>
         </div>
 
-        <div className="px-3 pb-3">
+        <div className="px-2.5 pb-3">
           <button
             onClick={() => {
               setComposeMode('new');
               setComposeReplyTo(null);
               setComposeOpen(true);
             }}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-3 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-700"
+            title="写邮件 (C)"
+            className={`flex h-9 items-center overflow-hidden rounded-xl bg-brand-600 text-xs font-semibold text-white shadow-sm transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-brand-700 ${
+              sidebarCollapsed ? 'w-10 justify-center px-0' : 'w-full justify-center gap-2 px-3'
+            }`}
           >
-            <PenSquare className="h-3.5 w-3.5" />
-            写邮件
+            <PenSquare className="h-4 w-4 shrink-0" />
+            <span className={`whitespace-nowrap transition-opacity duration-150 ${sidebarCollapsed ? 'hidden' : 'opacity-100'}`}>
+              写邮件
+            </span>
           </button>
         </div>
 
-        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2.5 text-xs">
+        <nav className="flex-1 space-y-0.5 overflow-x-hidden overflow-y-auto px-2.5 text-xs">
           <NavItem
             active={scope === 'unified_inbox'}
             icon={<Inbox className="h-4 w-4" />}
             label="统一收件箱"
             badge={counts.unified_unread}
+            collapsed={sidebarCollapsed}
             onClick={() => {
               setScope('unified_inbox');
               setActiveFolderId(null);
@@ -496,6 +552,7 @@ export default function App() {
             icon={<Clock className="h-4 w-4" />}
             label="稍后处理"
             badge={counts.set_aside_count}
+            collapsed={sidebarCollapsed}
             onClick={() => {
               setScope('set_aside');
               setActiveFolderId(null);
@@ -506,6 +563,7 @@ export default function App() {
             icon={<Star className="h-4 w-4" />}
             label="星标邮件"
             badge={counts.starred_count}
+            collapsed={sidebarCollapsed}
             onClick={() => {
               setScope('starred');
               setActiveFolderId(null);
@@ -515,6 +573,7 @@ export default function App() {
             active={scope === 'sent'}
             icon={<Send className="h-4 w-4" />}
             label="已发送"
+            collapsed={sidebarCollapsed}
             onClick={() => {
               setScope('sent');
               setActiveFolderId(null);
@@ -524,6 +583,7 @@ export default function App() {
             active={scope === 'trash'}
             icon={<Trash2 className="h-4 w-4" />}
             label="已删除"
+            collapsed={sidebarCollapsed}
             onClick={() => {
               setScope('trash');
               setActiveFolderId(null);
@@ -532,7 +592,8 @@ export default function App() {
 
           <div className="my-3 border-t border-slate-200/70 dark:border-slate-800/80" />
 
-          <div className="flex items-center justify-between px-2 pb-1 text-[11px] font-medium text-slate-400">
+          <div className={`w-[196px] transition-opacity duration-200 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-100'}`}>
+          <div className="flex items-center justify-between whitespace-nowrap px-2 pb-1 text-[11px] font-medium text-slate-400">
             <span>邮箱账号</span>
             <button
               onClick={() => setAccountModalOpen(true)}
@@ -545,7 +606,7 @@ export default function App() {
 
           {accounts.map((acc) => (
             <div key={acc.id} className="mb-2">
-              <div className="flex items-center gap-2 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <div className="flex items-center gap-2 whitespace-nowrap px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                     acc.enabled ? 'bg-emerald-500' : 'bg-slate-400'
@@ -561,7 +622,7 @@ export default function App() {
                       setScope('folder');
                       setActiveFolderId(f.id);
                     }}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] transition ${
+                    className={`flex w-full items-center justify-between whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] transition ${
                       scope === 'folder' && activeFolderId === f.id
                         ? 'bg-brand-600/10 font-semibold text-brand-700 dark:bg-brand-500/20 dark:text-blue-300'
                         : 'text-slate-600 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/5'
@@ -578,25 +639,32 @@ export default function App() {
               </div>
             </div>
           ))}
+          </div>
         </nav>
 
-        <div className="flex items-center justify-between border-t border-slate-200/60 px-3 py-2.5 text-xs dark:border-slate-800/80">
+        <div className="flex items-center justify-between overflow-hidden border-t border-slate-200/60 px-2.5 py-2.5 text-xs dark:border-slate-800/80">
           <button
             onClick={() => setAccountModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-slate-600 hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/5"
+            title="添加账号"
+            className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-lg py-1.5 text-slate-600 hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/5 ${
+              sidebarCollapsed ? 'hidden' : 'gap-1.5 px-2'
+            }`}
           >
-            <Plus className="h-3.5 w-3.5" />
-            添加账号
+            <Plus className="h-3.5 w-3.5 shrink-0" />
+            <span>添加账号</span>
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
             title="设置与性能监控"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/10"
+            className={`flex h-9 w-10 shrink-0 items-center justify-center rounded-xl text-slate-500 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/10 ${
+              sidebarCollapsed ? 'mx-auto' : ''
+            }`}
           >
             <Settings className="h-4 w-4" />
           </button>
         </div>
       </aside>
+      </div>
 
       {/* 2. Middle Solid Canvas Message List (Pure White / Pure Dark) */}
       <section className="canvas-panel relative z-10 flex w-[348px] shrink-0 flex-col overflow-hidden rounded-2xl">
@@ -635,6 +703,15 @@ export default function App() {
               ))}
             </div>
             <div className="flex items-center gap-1">
+              {scope === 'trash' && messages.length > 0 && (
+                <button
+                  onClick={handleEmptyTrash}
+                  className="mr-1 rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 dark:hover:bg-rose-900/60"
+                  title="彻底清空已删除邮件"
+                >
+                  清空已删除
+                </button>
+              )}
               <button
                 onClick={toggleViewMode}
                 title={threaded ? '当前：会话聚合（点击切换单封）' : '当前：单封平铺（点击切换会话）'}
@@ -765,6 +842,7 @@ export default function App() {
         <MessageView
           messages={threadDetails}
           isDark={isDark}
+          isTrashView={scope === 'trash'}
           onReply={(msg, mode) => {
             setComposeMode(mode);
             setComposeReplyTo(msg);
@@ -812,6 +890,8 @@ export default function App() {
           onGlassStyleChange={setGlassStyle}
           glassIntensity={glassIntensity}
           onGlassIntensityChange={setGlassIntensity}
+          floatingRail={floatingRail}
+          onFloatingRailChange={setFloatingRail}
           onClose={() => setSettingsOpen(false)}
           onConfigSaved={setConfig}
           onThemePreview={(theme) => setConfig((prev) => (prev ? { ...prev, theme } : prev))}
@@ -861,23 +941,38 @@ const NavItem: React.FC<{
   icon: React.ReactNode;
   label: string;
   badge?: number;
+  collapsed?: boolean;
   onClick: () => void;
-}> = ({ active, icon, label, badge, onClick }) => (
+}> = ({ active, icon, label, badge, collapsed = false, onClick }) => (
   <button
     onClick={onClick}
-    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 transition ${
+    title={badge && badge > 0 ? `${label} (${badge})` : label}
+    className={`relative flex h-10 w-full items-center justify-between overflow-hidden rounded-xl transition-colors duration-200 ${
       active
         ? 'nav-active-pill font-semibold'
         : 'text-slate-700 hover:bg-black/[0.05] dark:text-slate-300 dark:hover:bg-white/[0.07]'
     }`}
   >
-    <span className="flex items-center gap-2.5">
-      {icon}
-      <span>{label}</span>
-    </span>
-    {typeof badge === 'number' && badge > 0 && (
+    <span className="flex min-w-0 items-center">
+      <span className="relative flex h-10 w-10 shrink-0 items-center justify-center">
+        {icon}
+        {collapsed && typeof badge === 'number' && badge > 0 && (
+          <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold leading-none text-white shadow-sm ring-2 ring-white/80 dark:ring-[#221f28]">
+            {badge > 99 ? '99+' : badge}
+          </span>
+        )}
+      </span>
       <span
-        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+        className={`whitespace-nowrap pr-2 transition-opacity duration-200 ${
+          collapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-75'
+        }`}
+      >
+        {label}
+      </span>
+    </span>
+    {!collapsed && typeof badge === 'number' && badge > 0 && (
+      <span
+        className={`mr-2.5 shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition-opacity duration-200 ${
           active
             ? 'bg-white/20 text-current dark:bg-black/15'
             : 'bg-black/[0.08] text-slate-700 dark:bg-white/15 dark:text-slate-200'

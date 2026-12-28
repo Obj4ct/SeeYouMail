@@ -302,6 +302,7 @@ pub struct AppConfig {
     pub sidebar_width: u32,
     pub list_width: u32,
     pub update_repo: String,             // e.g. "SeeYouMail/SeeYouMail"
+    pub sync_delete_remote: bool,        // sync permanent deletes to IMAP server (\Deleted + EXPUNGE)
 }
 
 impl Default for AppConfig {
@@ -321,6 +322,7 @@ impl Default for AppConfig {
             sidebar_width: 220,
             list_width: 340,
             update_repo: "SeeYouMail/SeeYouMail".to_string(),
+            sync_delete_remote: false,
         }
     }
 }

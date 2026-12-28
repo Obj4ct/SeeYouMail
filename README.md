@@ -97,6 +97,14 @@ powershell -ExecutionPolicy Bypass -File packaging/portable/build-portable.ps1
 
 ---
 
+## 贡献指南
+
+欢迎提交 Issue 与 Pull Request。
+
+如果对你有用，请点一个 Star！
+
+---
+
 ## 📄 开源协议与版权声明
 
 Copyright © 2026 **素曜 (Suyao)**. All rights reserved.
@@ -104,3 +112,11 @@ Copyright © 2026 **素曜 (Suyao)**. All rights reserved.
 本项目采用 **[Apache License 2.0](LICENSE)** 开源协议，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
 欢迎使用、修改与贡献；二开分发时请保留版权声明（**素曜**）与 `NOTICE` 文件，且未经授权不得使用“SeeYouMail / 思邮”官方商标名称作为产品标题。
+
+---
+
+## 给作者加鸡腿
+
+| 微信 | 支付宝 |
+| :---: | :---: |
+| <img src="assets/donation/reward-wx.png" alt="微信赞赏码" width="216"> | <img src="assets/donation/reward-alipay.jpg" alt="支付宝赞赏码" width="196"> |

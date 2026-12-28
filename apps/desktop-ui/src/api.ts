@@ -30,6 +30,7 @@ const defaultConfig: AppConfig = {
   sidebar_width: 220,
   list_width: 340,
   update_repo: 'SeeYouMail/SeeYouMail',
+  sync_delete_remote: false,
 };
 
 export async function getBootstrapInfo(): Promise<BootstrapInfo> {

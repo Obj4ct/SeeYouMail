@@ -19,6 +19,8 @@ interface Props {
   onGlassStyleChange: (style: 'white-flow' | 'aurora' | 'minimal') => void;
   glassIntensity: number;
   onGlassIntensityChange: (val: number) => void;
+  floatingRail: boolean;
+  onFloatingRailChange: (floating: boolean) => void;
   onClose: () => void;
   onConfigSaved: (cfg: AppConfig) => void;
   onThemePreview: (theme: AppConfig['theme']) => void;
@@ -34,6 +36,8 @@ export const SettingsModal: React.FC<Props> = ({
   onGlassStyleChange,
   glassIntensity,
   onGlassIntensityChange,
+  floatingRail,
+  onFloatingRailChange,
   onClose,
   onConfigSaved,
   onThemePreview,
@@ -253,6 +257,32 @@ export const SettingsModal: React.FC<Props> = ({
               type="checkbox"
               checked={draft.auto_copy_otp}
               onChange={(e) => setDraft({ ...draft, auto_copy_otp: e.target.checked })}
+              className="h-4 w-4 accent-brand-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">悬浮菜单栏模式</div>
+              <div className="text-slate-600 dark:text-slate-300">收起为极简图标栏，新邮件以数字角标提醒</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={floatingRail}
+              onChange={(e) => onFloatingRailChange(e.target.checked)}
+              className="h-4 w-4 accent-brand-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">删除邮件时同步删除远端邮箱邮件</div>
+              <div className="text-slate-600 dark:text-slate-300">彻底删除时调用 IMAP STORE +FLAGS (\Deleted) + EXPUNGE</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.sync_delete_remote}
+              onChange={(e) => setDraft({ ...draft, sync_delete_remote: e.target.checked })}
               className="h-4 w-4 accent-brand-600"
             />
           </label>

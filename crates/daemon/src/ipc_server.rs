@@ -629,10 +629,33 @@ async fn dispatch_rpc(
         }
         methods::MESSAGE_DELETE => {
             let p: MessageDeleteParams = parse_params(params)?;
+            let sync_remote = p.permanent && state.config.lock().unwrap().sync_delete_remote;
+            let mut remote_targets: Vec<(AccountSummary, String, String, u32)> = Vec::new();
             {
                 let conn = state.db.lock().unwrap();
                 for mid in &p.message_ids {
                     if p.permanent {
+                        if sync_remote {
+                            if let Ok((acc_id, folder_remote, uid)) = conn.query_row(
+                                "SELECT m.account_id, f.remote_name, m.remote_uid
+                                 FROM messages m JOIN folders f ON m.folder_id = f.id
+                                 WHERE m.id = ?1",
+                                params![mid],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, i64>(2)? as u32,
+                                    ))
+                                },
+                            ) {
+                                if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
+                                    if acc.enabled && uid > 0 {
+                                        remote_targets.push((acc, secret_ref, folder_remote, uid));
+                                    }
+                                }
+                            }
+                        }
                         let _ = conn.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
                     } else {
                         let trash_id: Option<String> = conn
@@ -653,6 +676,33 @@ async fn dispatch_rpc(
                         }
                     }
                 }
+            }
+            if !remote_targets.is_empty() {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    for (acc, secret_ref, folder_remote, uid) in remote_targets {
+                        if let Ok(Some(secret)) = bg_state.creds.get_secret(&secret_ref) {
+                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                            if let Ok(mut session) = imap::connect_and_login(
+                                &acc.imap_host,
+                                acc.imap_port,
+                                acc.imap_tls,
+                                acc.proxy_mode,
+                                acc.proxy_url.as_deref(),
+                                &acc.provider_id,
+                                &acc.email,
+                                &auth,
+                            )
+                            .await
+                            {
+                                if let Err(e) = imap::delete_remote_message(&mut session, &folder_remote, uid).await {
+                                    tracing::warn!("Remote IMAP delete failed for uid={uid}: {e}");
+                                }
+                                let _ = session.logout().await;
+                            }
+                        }
+                    }
+                });
             }
             state.notify_db_changed(&["messages", "folders"], None);
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
