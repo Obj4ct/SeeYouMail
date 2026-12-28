@@ -25,6 +25,7 @@ import {
 
 interface Props {
   messages: MessageDetail[];
+  isDark: boolean;
   onReply: (msg: MessageDetail, mode: 'reply' | 'replyAll' | 'forward') => void;
   onRefresh: () => void;
   onToast: (text: string) => void;
@@ -32,6 +33,7 @@ interface Props {
 
 export const MessageView: React.FC<Props> = ({
   messages,
+  isDark,
   onReply,
   onRefresh,
   onToast,
@@ -220,6 +222,7 @@ export const MessageView: React.FC<Props> = ({
             <EmailCard
               key={msg.id}
               msg={msg}
+              isDark={isDark}
               allowOnce={allowOnce}
               onLoadImagesOnce={() =>
                 setAllowOnceIds((prev) => new Set(prev).add(msg.id))
@@ -236,11 +239,12 @@ export const MessageView: React.FC<Props> = ({
 
 const EmailCard: React.FC<{
   msg: MessageDetail;
+  isDark: boolean;
   allowOnce: boolean;
   onLoadImagesOnce: () => void;
   onTrustSender: () => void;
   onDownloadAttachment: (id: string) => void;
-}> = ({ msg, allowOnce, onLoadImagesOnce, onTrustSender, onDownloadAttachment }) => {
+}> = ({ msg, isDark, allowOnce, onLoadImagesOnce, onTrustSender, onDownloadAttachment }) => {
   const hasBlockedImages = msg.html_sanitized.includes('data-blocked-src=');
   const hasBlockedTrackers = msg.html_sanitized.includes('data-blocked-tracker=');
 
@@ -251,8 +255,15 @@ const EmailCard: React.FC<{
     const csp = allowOnce
       ? "default-src 'none'; img-src https: http: data: cid: blob:; style-src 'unsafe-inline';"
       : "default-src 'none'; img-src data: cid: blob:; style-src 'unsafe-inline';";
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:12px 4px;font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.65;color:#1e293b;word-break:break-word;}img{max-width:100%;height:auto;}a{color:#2563eb;}pre{white-space:pre-wrap;background:#f8fafc;padding:10px;border-radius:8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #cbd5e1;color:#64748b;}</style></head><body>${html || `<pre>${msg.text_plain}</pre>`}</body></html>`;
-  }, [msg.html_sanitized, msg.text_plain, allowOnce]);
+    const bg = isDark ? '#1a1a1e' : '#ffffff';
+    const fg = isDark ? '#e5e7eb' : '#1e293b';
+    const heading = isDark ? '#f8fafc' : '#0f172a';
+    const link = isDark ? '#60a5fa' : '#2563eb';
+    const codeBg = isDark ? 'rgba(255,255,255,0.08)' : '#f1f5f9';
+    const quoteBorder = isDark ? '#3f3f46' : '#cbd5e1';
+    const quoteFg = isDark ? '#a1a1aa' : '#64748b';
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:14px 6px;background:${bg};color:${fg};font-family:'Segoe UI Variable Text','Microsoft YaHei UI',system-ui,sans-serif;font-size:14px;line-height:1.7;word-break:break-word;}h1,h2,h3,h4{color:${heading};}img{max-width:100%;height:auto;}img[data-blocked-tracker]{display:none !important;}a{color:${link};}code{background:${codeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;}pre{white-space:pre-wrap;background:${codeBg};padding:10px;border-radius:8px;}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid ${quoteBorder};color:${quoteFg};}</style></head><body>${html || `<pre>${msg.text_plain}</pre>`}</body></html>`;
+  }, [msg.html_sanitized, msg.text_plain, allowOnce, isDark]);
 
   const dateText = new Date(msg.sent_at * 1000).toLocaleString('zh-CN', {
     year: 'numeric',
@@ -317,7 +328,7 @@ const EmailCard: React.FC<{
       )}
 
       {/* Sandboxed Email Body */}
-      <div className="bg-white px-3">
+      <div className={isDark ? 'bg-[#1a1a1e] px-3' : 'bg-white px-3'}>
         <iframe
           title={`mail-${msg.id}`}
           sandbox="allow-popups allow-popups-to-escape-sandbox"

@@ -262,6 +262,30 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_window_glass(app: AppHandle, dark: bool, opacity: u8) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window_vibrancy::clear_acrylic(&window);
+            let _ = window_vibrancy::clear_mica(&window);
+            let color = if dark {
+                (28u8, 26u8, 34u8, opacity)
+            } else {
+                (244u8, 246u8, 250u8, opacity)
+            };
+            if window_vibrancy::apply_acrylic(&window, Some(color)).is_err() {
+                let _ = window_vibrancy::apply_mica(&window, Some(dark));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, dark, opacity);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn cancel_delayed_exit(state: State<'_, Arc<AppState>>) {
     state.hide_generation.fetch_add(1, Ordering::SeqCst);
 }
@@ -331,11 +355,13 @@ fn main() {
     tauri::Builder::default()
         .manage(Arc::clone(&state))
         .setup(move |app| {
-            // Apply native Windows 11 Mica translucency (gracefully falls back on Windows 10)
+            // Apply native Windows 11/10 Acrylic frosted glass translucency (fallback to Mica)
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 {
-                    let _ = window_vibrancy::apply_mica(&window, None);
+                    if window_vibrancy::apply_acrylic(&window, Some((244, 246, 250, 96))).is_err() {
+                        let _ = window_vibrancy::apply_mica(&window, None);
+                    }
                 }
             }
 
@@ -442,6 +468,7 @@ fn main() {
             pick_folder,
             set_custom_data_dir,
             reveal_in_explorer,
+            set_window_glass,
             cancel_delayed_exit,
             show_main_window,
         ])

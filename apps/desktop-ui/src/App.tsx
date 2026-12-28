@@ -33,6 +33,7 @@ import {
   listFolders,
   queryMessages,
   searchMessages,
+  setWindowGlass,
   subscribeDaemonEvents,
   subscribeFlushEvent,
 } from './api';
@@ -115,7 +116,13 @@ export default function App() {
       String(glassIntensity / 100)
     );
     localStorage.setItem('seeyoumail.glassIntensity', String(glassIntensity));
-  }, [glassIntensity]);
+    // Sync native OS Acrylic glass opacity so the desktop actually shows through the window frame
+    const isDark = document.documentElement.classList.contains('dark');
+    const alpha = glassStyle === 'minimal' ? 255 : Math.round((glassIntensity / 100) * 195);
+    setWindowGlass(isDark, alpha).catch(() => {});
+  }, [glassIntensity, glassStyle, config?.theme]);
+
+  const [isDark, setIsDark] = useState(false);
 
   // Theme application
   useEffect(() => {
@@ -123,6 +130,7 @@ export default function App() {
     const root = document.documentElement;
     const apply = (dark: boolean) => {
       root.classList.toggle('dark', dark);
+      setIsDark(dark);
     };
     if (theme === 'dark') {
       apply(true);
@@ -756,6 +764,7 @@ export default function App() {
       <main className="canvas-panel relative z-10 min-w-0 flex-1 overflow-hidden rounded-2xl">
         <MessageView
           messages={threadDetails}
+          isDark={isDark}
           onReply={(msg, mode) => {
             setComposeMode(mode);
             setComposeReplyTo(msg);

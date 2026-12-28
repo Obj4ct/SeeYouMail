@@ -167,6 +167,12 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke('reveal_in_explorer', { path });
 }
 
+export async function setWindowGlass(dark: boolean, opacity: number): Promise<void> {
+  if (!isTauri()) return;
+  const clamped = Math.max(0, Math.min(255, Math.round(opacity)));
+  await invoke('set_window_glass', { dark, opacity: clamped });
+}
+
 export async function subscribeDaemonEvents(
   handler: (event: string, payload: Record<string, unknown>) => void
 ): Promise<UnlistenFn> {

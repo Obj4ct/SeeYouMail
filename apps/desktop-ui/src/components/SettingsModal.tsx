@@ -169,7 +169,7 @@ export const SettingsModal: React.FC<Props> = ({
             </div>
             <div className="pt-1">
               <div className="mb-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
-                <span>玻璃边框与磨砂质感强度</span>
+                <span>四周原生玻璃透明度 / 磨砂浓度</span>
                 <span className="font-mono font-semibold text-slate-900 dark:text-white">
                   {glassIntensity}%
                 </span>
@@ -184,9 +184,9 @@ export const SettingsModal: React.FC<Props> = ({
                 className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-brand-600 dark:bg-slate-700"
               />
               <div className="mt-1 flex justify-between text-[10px] text-slate-400">
-                <span>轻薄通透</span>
+                <span>水晶全透明（透出桌面）</span>
                 <span>均衡磨砂</span>
-                <span>立体高光边框</span>
+                <span>浓郁玻璃</span>
               </div>
             </div>
           </div>
