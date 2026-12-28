@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Globe, Loader2, ShieldCheck, X } from 'lucide-react';
-import type { AuthType, ProviderPreset, ProxyMode, TlsMode } from '../types';
+import type { AccountSummary, AuthType, ProviderPreset, ProxyMode, TlsMode } from '../types';
 import { daemonCall } from '../api';
 
 interface Props {
   open: boolean;
   providers: ProviderPreset[];
+  editingAccount?: AccountSummary | null;
   onClose: () => void;
   onAdded: () => void;
   onToast: (text: string) => void;
@@ -14,10 +15,12 @@ interface Props {
 export const AccountModal: React.FC<Props> = ({
   open,
   providers,
+  editingAccount = null,
   onClose,
   onAdded,
   onToast,
 }) => {
+  const isEditing = Boolean(editingAccount);
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [providerId, setProviderId] = useState('qq');
@@ -33,12 +36,43 @@ export const AccountModal: React.FC<Props> = ({
   const [proxyUrl, setProxyUrl] = useState('socks5://127.0.0.1:7890');
   const [oauthClientId, setOauthClientId] = useState('');
   const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
+  const [syncDays, setSyncDays] = useState(90);
+  const [enabled, setEnabled] = useState(true);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const selectedPreset = providers.find((p) => p.id === providerId);
 
   useEffect(() => {
+    if (!open) return;
+    if (editingAccount) {
+      setEmail(editingAccount.email);
+      setDisplayName(editingAccount.display_name);
+      setProviderId(editingAccount.provider_id);
+      setAuthType(editingAccount.auth_type);
+      setPassword('');
+      setImapHost(editingAccount.imap_host);
+      setImapPort(editingAccount.imap_port);
+      setImapTls(editingAccount.imap_tls);
+      setSmtpHost(editingAccount.smtp_host);
+      setSmtpPort(editingAccount.smtp_port);
+      setSmtpTls(editingAccount.smtp_tls);
+      setProxyMode(editingAccount.proxy_mode);
+      setProxyUrl(editingAccount.proxy_url || 'socks5://127.0.0.1:7890');
+      setSyncDays(editingAccount.sync_days);
+      setEnabled(editingAccount.enabled);
+    } else {
+      setEmail('');
+      setDisplayName('');
+      setPassword('');
+      setSyncDays(90);
+      setEnabled(true);
+      setOauthSessionId(null);
+    }
+  }, [open, editingAccount]);
+
+  useEffect(() => {
+    if (isEditing) return;
     const domain = email.split('@')[1]?.toLowerCase().trim();
     if (!domain) return;
     const match = providers.find((p) => p.domains.some((d) => d.toLowerCase() === domain));
@@ -46,7 +80,7 @@ export const AccountModal: React.FC<Props> = ({
       applyPreset(match);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [email]);
+  }, [email, isEditing]);
 
   const applyPreset = (preset: ProviderPreset) => {
     setProviderId(preset.id);
@@ -108,35 +142,48 @@ export const AccountModal: React.FC<Props> = ({
     }
   };
 
-  const handleAdd = async () => {
+  const handleSave = async () => {
     if (!email.trim()) {
       onToast('请填写邮箱地址');
       return;
     }
     setSaving(true);
     try {
-      await daemonCall('account.add', {
-        email: email.trim(),
-        display_name: displayName.trim() || email.trim(),
-        provider_id: providerId,
-        auth_type: authType,
-        imap_host: imapHost,
-        imap_port: Number(imapPort),
-        imap_tls: imapTls,
-        smtp_host: smtpHost,
-        smtp_port: Number(smtpPort),
-        smtp_tls: smtpTls,
-        proxy_mode: proxyMode,
-        proxy_url: proxyMode === 'custom' ? proxyUrl : null,
-        sync_days: 90,
-        password: authType === 'password' ? password : null,
-        oauth_session_id: oauthSessionId,
-      });
-      onToast('邮箱账号已安全添加到系统凭据库');
+      if (isEditing && editingAccount) {
+        await daemonCall('account.update', {
+          account_id: editingAccount.id,
+          display_name: displayName.trim() || email.trim(),
+          proxy_mode: proxyMode,
+          proxy_url: proxyMode === 'custom' ? proxyUrl : null,
+          sync_days: syncDays,
+          enabled,
+          password: password.trim() ? password : null,
+        });
+        onToast('账号设置已更新');
+      } else {
+        await daemonCall('account.add', {
+          email: email.trim(),
+          display_name: displayName.trim() || email.trim(),
+          provider_id: providerId,
+          auth_type: authType,
+          imap_host: imapHost,
+          imap_port: Number(imapPort),
+          imap_tls: imapTls,
+          smtp_host: smtpHost,
+          smtp_port: Number(smtpPort),
+          smtp_tls: smtpTls,
+          proxy_mode: proxyMode,
+          proxy_url: proxyMode === 'custom' ? proxyUrl : null,
+          sync_days: syncDays,
+          password: authType === 'password' ? password : null,
+          oauth_session_id: oauthSessionId,
+        });
+        onToast('邮箱账号已安全添加到系统凭据库');
+      }
       onAdded();
       onClose();
     } catch (e) {
-      onToast(`添加失败：${String(e)}`);
+      onToast(`${isEditing ? '更新' : '添加'}失败：${String(e)}`);
     } finally {
       setSaving(false);
     }
@@ -146,7 +193,7 @@ export const AccountModal: React.FC<Props> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl glass-modal">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div className="text-sm font-semibold">添加邮箱账号</div>
+          <div className="text-sm font-semibold">{isEditing ? '编辑邮箱账号' : '添加邮箱账号'}</div>
           <button onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
             <X className="h-4 w-4" />
           </button>
@@ -185,9 +232,10 @@ export const AccountModal: React.FC<Props> = ({
               <span className="text-slate-500">邮箱地址</span>
               <input
                 value={email}
+                disabled={isEditing}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@163.com"
-                className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-xs outline-none focus:border-brand-500 dark:border-slate-700"
+                className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-xs outline-none focus:border-brand-500 disabled:opacity-60 dark:border-slate-700"
               />
             </label>
             <label className="block space-y-1">
@@ -222,12 +270,16 @@ export const AccountModal: React.FC<Props> = ({
 
           {authType === 'password' ? (
             <label className="block space-y-1">
-              <span className="text-slate-500">密码 / 客户端授权码（加密存入 Windows 凭据库）</span>
+              <span className="text-slate-500">
+                {isEditing
+                  ? '新密码 / 授权码（留空则保留原凭据）'
+                  : '密码 / 客户端授权码（加密存入 Windows 凭据库）'}
+              </span>
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入 16 位授权码或邮箱密码"
+                placeholder={isEditing ? '留空表示不修改' : '请输入 16 位授权码或邮箱密码'}
                 className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-xs outline-none focus:border-brand-500 dark:border-slate-700"
               />
             </label>
@@ -331,11 +383,11 @@ export const AccountModal: React.FC<Props> = ({
               取消
             </button>
             <button
-              onClick={handleAdd}
+              onClick={handleSave}
               disabled={saving}
               className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-700 disabled:opacity-50"
             >
-              {saving ? '保存中…' : '添加账号'}
+              {saving ? '保存中…' : isEditing ? '保存修改' : '添加账号'}
             </button>
           </div>
         </div>

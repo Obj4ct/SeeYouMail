@@ -54,11 +54,46 @@ async fn sync_all_enabled_accounts(state: &Arc<DaemonState>) {
     };
 
     if accounts.is_empty() {
+        emit_sync_progress(
+            state,
+            "all",
+            None,
+            "done",
+            0,
+            0,
+            Some("暂无启用的邮箱账号，请先添加或启用账号".to_string()),
+        );
         return;
     }
 
+    let mut total_new = 0usize;
+    let mut errors = Vec::new();
     for (acc, secret_ref) in accounts {
-        let _ = sync_single_account(state, &acc, &secret_ref).await;
+        match sync_single_account(state, &acc, &secret_ref).await {
+            Ok(n) => total_new += n,
+            Err(e) => {
+                let reason = format!("{}: {}", acc.email, e);
+                emit_sync_progress(
+                    state,
+                    &acc.id,
+                    None,
+                    "error",
+                    0,
+                    0,
+                    Some(reason.clone()),
+                );
+                errors.push(reason);
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        let msg = if total_new > 0 {
+            format!("同步完成：拉取到 {total_new} 封新邮件")
+        } else {
+            "同步完成：所有邮箱已是最新".to_string()
+        };
+        emit_sync_progress(state, "all", None, "done", total_new, total_new, Some(msg));
     }
 
     state.shrink_db();
@@ -123,7 +158,7 @@ async fn sync_single_account(
     state: &Arc<DaemonState>,
     acc: &AccountSummary,
     secret_ref: &str,
-) -> Result<()> {
+) -> Result<usize> {
     emit_sync_progress(state, &acc.id, None, "connecting", 0, 0, None);
     let secret = resolve_secret_or_refresh(state, acc, secret_ref).await?;
     let auth = imap::auth_from_secret(acc.auth_type, &secret);
@@ -162,6 +197,7 @@ async fn sync_single_account(
         }
     }
 
+    let mut synced_count = 0usize;
     if let Some(fid) = inbox_id {
         let last_uid: u32 = {
             let conn = state.db.lock().unwrap();
@@ -176,6 +212,7 @@ async fn sync_single_account(
         emit_sync_progress(state, &acc.id, Some(&fid), "headers", 0, 0, None);
         let fetched = imap::fetch_new_messages(&mut session, &inbox_remote, last_uid, 50).await?;
         let total = fetched.len();
+        synced_count = total;
         let mut max_uid = last_uid;
 
         let auto_copy_otp = state.config.lock().unwrap().auto_copy_otp;
@@ -280,8 +317,8 @@ async fn sync_single_account(
 
     let _ = session.logout().await;
     state.active_idle_count.fetch_sub(1, Ordering::Relaxed);
-    emit_sync_progress(state, &acc.id, None, "idle", 0, 0, None);
-    Ok(())
+    emit_sync_progress(state, &acc.id, None, "idle", synced_count, synced_count, None);
+    Ok(synced_count)
 }
 
 /// On-demand body fetch for older header-only messages.

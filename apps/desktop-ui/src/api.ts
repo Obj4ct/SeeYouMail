@@ -31,6 +31,7 @@ const defaultConfig: AppConfig = {
   list_width: 340,
   update_repo: 'SeeYouMail/SeeYouMail',
   sync_delete_remote: false,
+  sync_drafts_remote: false,
 };
 
 export async function getBootstrapInfo(): Promise<BootstrapInfo> {
@@ -151,6 +152,18 @@ export async function openLocalFile(path: string): Promise<void> {
   if (isTauri()) {
     await invoke('open_local_file', { path });
   }
+}
+
+export interface PickedFile {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  mime_type: string;
+}
+
+export async function pickFiles(): Promise<PickedFile[]> {
+  if (!isTauri()) return [];
+  return invoke<PickedFile[]>('pick_files');
 }
 
 export async function pickFolder(title?: string): Promise<string | null> {

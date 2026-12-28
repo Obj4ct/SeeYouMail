@@ -18,6 +18,7 @@ export interface AppConfig {
   list_width: number;
   update_repo: string;
   sync_delete_remote: boolean;
+  sync_drafts_remote: boolean;
 }
 
 export interface ProviderPreset {

@@ -200,6 +200,92 @@ fn open_local_file(path: String) -> Result<(), String> {
     open_path_default(std::path::Path::new(&path)).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct PickedFile {
+    filename: String,
+    path: String,
+    size_bytes: u64,
+    mime_type: String,
+}
+
+fn guess_mime_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("7z") => "application/x-7z-compressed",
+        Some("rar") => "application/vnd.rar",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("txt") | Some("log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("mp4") => "video/mp4",
+        Some("mp3") => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+fn pick_files() -> Result<Vec<PickedFile>, String> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Multiselect = $true; \
+            $d.Title = '选择要发送的附件'; \
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+              $d.FileNames | ForEach-Object { Write-Output $_ } \
+            }";
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("打开文件选择器失败: {e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = std::path::Path::new(trimmed);
+            if let Ok(meta) = std::fs::metadata(p) {
+                let filename = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                out.push(PickedFile {
+                    filename,
+                    path: trimmed.to_string(),
+                    size_bytes: meta.len(),
+                    mime_type: guess_mime_type(p).to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
 #[tauri::command]
 fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     #[cfg(windows)]
@@ -465,6 +551,7 @@ fn main() {
             copy_text,
             open_external_url,
             open_local_file,
+            pick_files,
             pick_folder,
             set_custom_data_dir,
             reveal_in_explorer,

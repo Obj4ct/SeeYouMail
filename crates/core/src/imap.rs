@@ -386,6 +386,19 @@ pub async fn delete_remote_message(
     Ok(())
 }
 
+/// Append a saved draft RFC 5322 message to the remote Drafts folder.
+pub async fn append_draft_message(
+    session: &mut TlsImapSession,
+    drafts_folder: &str,
+    raw_rfc5322: &[u8],
+) -> Result<()> {
+    session
+        .append(drafts_folder, Some("\\Draft \\Seen"), None, raw_rfc5322)
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP APPEND 草稿失败: {e}")))?;
+    Ok(())
+}
+
 /// Append a sent RFC 5322 message to the remote Sent folder (skipped automatically for Gmail/QQ/Outlook).
 pub async fn append_sent_message(
     session: &mut TlsImapSession,

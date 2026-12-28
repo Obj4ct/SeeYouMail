@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Send, X } from 'lucide-react';
+import { AlertTriangle, Paperclip, Send, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
-import { daemonCall } from '../api';
+import { daemonCall, formatBytes, pickFiles, type PickedFile } from '../api';
+
+const SMTP_SOFT_LIMIT_BYTES = 25 * 1024 * 1024; // 25 MiB raw (~33 MiB after Base64)
 
 interface Props {
   open: boolean;
@@ -27,6 +29,7 @@ export const ComposeModal: React.FC<Props> = ({
   const [cc, setCc] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
+  const [attachments, setAttachments] = useState<PickedFile[]>([]);
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
@@ -50,9 +53,30 @@ export const ComposeModal: React.FC<Props> = ({
       setSubject('');
       setBody('');
     }
+    setAttachments([]);
   }, [open, replyTo, mode, accounts]);
 
   if (!open) return null;
+
+  const totalAttBytes = attachments.reduce((sum, a) => sum + a.size_bytes, 0);
+  const exceedsLimit = totalAttBytes > SMTP_SOFT_LIMIT_BYTES;
+
+  const handlePickAttachments = async () => {
+    try {
+      const files = await pickFiles();
+      if (files.length === 0) return;
+      setAttachments((prev) => {
+        const existing = new Set(prev.map((x) => x.path));
+        return [...prev, ...files.filter((f) => !existing.has(f.path))];
+      });
+    } catch (e) {
+      onToast(`选择附件失败：${String(e)}`);
+    }
+  };
+
+  const handleRemoveAttachment = (path: string) => {
+    setAttachments((prev) => prev.filter((a) => a.path !== path));
+  };
 
   const parseList = (raw: string) =>
     raw
@@ -73,7 +97,13 @@ export const ComposeModal: React.FC<Props> = ({
         text_body: body,
         in_reply_to: replyTo?.message_id_hdr ?? null,
         references: replyTo?.references_hdr ?? null,
-        attachments: [],
+        attachments: attachments.map((a) => ({
+          filename: a.filename,
+          mime_type: a.mime_type,
+          path: a.path,
+          content_id: null,
+          is_inline: false,
+        })),
       });
       onToast('已保存到草稿箱');
     } catch (e) {
@@ -108,7 +138,13 @@ export const ComposeModal: React.FC<Props> = ({
         text_body: body,
         in_reply_to: replyTo?.message_id_hdr ?? null,
         references: replyTo?.references_hdr ?? null,
-        attachments: [],
+        attachments: attachments.map((a) => ({
+          filename: a.filename,
+          mime_type: a.mime_type,
+          path: a.path,
+          content_id: null,
+          is_inline: false,
+        })),
       });
       onEnqueued(res.outbox_id, res.undo_secs);
       onClose();
@@ -182,13 +218,54 @@ export const ComposeModal: React.FC<Props> = ({
           className="flex-1 resize-none bg-transparent px-5 py-4 text-sm leading-relaxed outline-none"
         />
 
+        {(attachments.length > 0 || exceedsLimit) && (
+          <div className="border-t border-slate-200/70 bg-slate-50/70 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-900/50">
+            <div className="flex flex-wrap gap-1.5">
+              {attachments.map((att) => (
+                <div
+                  key={att.path}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-800"
+                >
+                  <Paperclip className="h-3 w-3 text-slate-400" />
+                  <span className="max-w-[160px] truncate font-medium">{att.filename}</span>
+                  <span className="text-[10px] text-slate-400">{formatBytes(att.size_bytes)}</span>
+                  <button
+                    onClick={() => handleRemoveAttachment(att.path)}
+                    className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-500"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-500">
+              <span>共 {attachments.length} 个附件 · 总大小 {formatBytes(totalAttBytes)}</span>
+              {exceedsLimit && (
+                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                  <AlertTriangle className="h-3 w-3" />
+                  已超过常见邮局 25 MB 限制，可能被服务器拒收
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 dark:border-slate-800">
-          <button
-            onClick={handleSaveDraft}
-            className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            存为草稿
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handlePickAttachments}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Paperclip className="h-3.5 w-3.5" />
+              添加附件
+            </button>
+            <button
+              onClick={handleSaveDraft}
+              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              存为草稿
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             <button
               onClick={onClose}

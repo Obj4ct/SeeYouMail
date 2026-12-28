@@ -756,7 +756,75 @@ async fn dispatch_rpc(
             )
             .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?;
             drop(conn);
-            state.notify_db_changed(&["drafts"], Some(p.account_id));
+            state.notify_db_changed(&["drafts"], Some(p.account_id.clone()));
+
+            // Optionally mirror saved draft to remote IMAP Drafts folder
+            if state.config.lock().unwrap().sync_drafts_remote {
+                let maybe_acc = {
+                    let conn = state.db.lock().unwrap();
+                    db::get_account(&conn, &p.account_id).ok().flatten()
+                };
+                if let Some((acc, secret_ref)) = maybe_acc {
+                    if acc.enabled {
+                        let bg_state = Arc::clone(state);
+                        let draft_to = p.to.clone();
+                        let draft_cc = p.cc.clone();
+                        let draft_bcc = p.bcc.clone();
+                        let draft_subject = p.subject.clone();
+                        let draft_html = p.html_body.clone();
+                        let draft_text = p.text_body.clone();
+                        let draft_in_reply_to = p.in_reply_to.clone();
+                        let draft_refs = p.references.clone();
+                        let draft_atts = p.attachments.clone();
+                        tokio::spawn(async move {
+                            if let Ok((_, raw)) = smtp::build_rfc5322_message(
+                                &acc.display_name,
+                                &acc.email,
+                                &draft_to,
+                                &draft_cc,
+                                &draft_bcc,
+                                &draft_subject,
+                                &draft_html,
+                                &draft_text,
+                                draft_in_reply_to.as_deref(),
+                                draft_refs.as_deref(),
+                                &draft_atts,
+                            ) {
+                                if let Ok(Some(secret)) = bg_state.creds.get_secret(&secret_ref) {
+                                    let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                                    if let Ok(mut session) = imap::connect_and_login(
+                                        &acc.imap_host,
+                                        acc.imap_port,
+                                        acc.imap_tls,
+                                        acc.proxy_mode,
+                                        acc.proxy_url.as_deref(),
+                                        &acc.provider_id,
+                                        &acc.email,
+                                        &auth,
+                                    )
+                                    .await
+                                    {
+                                        let draft_folder = imap::discover_folders(&mut session)
+                                            .await
+                                            .ok()
+                                            .and_then(|fs| {
+                                                fs.into_iter()
+                                                    .find(|f| f.role.as_deref() == Some("drafts"))
+                                                    .map(|f| f.remote_name)
+                                            })
+                                            .unwrap_or_else(|| "Drafts".to_string());
+                                        if let Err(e) = imap::append_draft_message(&mut session, &draft_folder, &raw).await {
+                                            tracing::warn!("Remote draft sync failed: {e}");
+                                        }
+                                        let _ = session.logout().await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
             Ok(serde_json::to_value(DraftSaveResult { draft_id, updated_at: now }).unwrap())
         }
         methods::DRAFT_DELETE => {

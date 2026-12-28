@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
   Clock,
   FileEdit,
   Inbox,
+  Info,
   Layers,
   List,
   Minus,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
+  Pencil,
   PenSquare,
   Plus,
   RefreshCw,
@@ -32,6 +37,7 @@ import {
   getThreadMessages,
   isTauri,
   listAccounts,
+  listDrafts,
   listFolders,
   queryMessages,
   searchMessages,
@@ -42,6 +48,7 @@ import {
 import type {
   AccountSummary,
   AppConfig,
+  DraftRow,
   FolderRow,
   MessageDetail,
   MessageListItem,
@@ -53,7 +60,21 @@ import { ComposeModal } from './components/ComposeModal';
 import { AccountModal } from './components/AccountModal';
 import { SettingsModal } from './components/SettingsModal';
 
-type NavScope = 'unified_inbox' | 'set_aside' | 'starred' | 'sent' | 'trash' | 'folder';
+type NavScope = 'unified_inbox' | 'set_aside' | 'starred' | 'sent' | 'drafts' | 'trash' | 'folder';
+
+type ToastKind = 'success' | 'error' | 'warning' | 'info';
+interface ToastItem {
+  id: number;
+  kind: ToastKind;
+  text: string;
+}
+
+function inferToastKind(text: string): ToastKind {
+  if (/失败|错误|无法|超时|拒收|异常/.test(text)) return 'error';
+  if (/警告|超过|暂无/.test(text)) return 'warning';
+  if (/成功|已完成|完成|已复制|已导出|已保存|已更新|已清空|已删除|已移至|已移除|已撤销|已添加|已信任|已加入|已开启|已关闭/.test(text)) return 'success';
+  return 'info';
+}
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -89,6 +110,7 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'unread' | 'attachments'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [messages, setMessages] = useState<MessageListItem[]>([]);
+  const [drafts, setDrafts] = useState<DraftRow[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [threadDetails, setThreadDetails] = useState<MessageDetail[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -97,17 +119,28 @@ export default function App() {
   const [composeReplyTo, setComposeReplyTo] = useState<MessageDetail | null>(null);
   const [composeMode, setComposeMode] = useState<'new' | 'reply' | 'replyAll' | 'forward'>('new');
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeqRef = useRef(1);
   const [undoBanner, setUndoBanner] = useState<{ outboxId: string; left: number } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listParentRef = useRef<HTMLDivElement>(null);
 
-  const showToast = useCallback((text: string) => {
-    setToast(text);
-    setTimeout(() => setToast((curr) => (curr === text ? null : curr)), 2600);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const showToast = useCallback((text: string, explicitKind?: ToastKind) => {
+    const kind = explicitKind ?? inferToastKind(text);
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
+    const duration = kind === 'error' ? 5200 : kind === 'warning' ? 3800 : 2800;
+    setTimeout(() => {
+      setToasts((curr) => curr.filter((t) => t.id !== id));
+    }, duration);
   }, []);
 
   // Glass visual style & intensity application
@@ -159,14 +192,21 @@ export default function App() {
   const compact = (config?.density ?? 'comfortable') === 'compact';
 
   const refreshMetaAndList = useCallback(async () => {
-    const [accs, fls, cnt] = await Promise.all([
+    const [accs, fls, cnt, drf] = await Promise.all([
       listAccounts(),
       listFolders(),
       getSidebarCounts(),
+      listDrafts(),
     ]);
     setAccounts(accs);
     setFolders(fls);
     setCounts(cnt);
+    setDrafts(drf);
+
+    if (scope === 'drafts') {
+      setMessages([]);
+      return;
+    }
 
     const trimmed = searchQuery.trim();
     const list = trimmed
@@ -236,9 +276,23 @@ export default function App() {
       if (event === 'event.db_changed' || event === 'event.new_mail') {
         refreshMetaAndList();
       } else if (event === 'event.sync_progress') {
-        setSyncing(payload.phase !== 'idle' && payload.phase !== 'error');
+        const phase = String(payload.phase ?? '');
+        const msg = typeof payload.message === 'string' ? payload.message : '';
+        if (phase === 'done') {
+          setSyncing(false);
+          if (msg) {
+            showToast(msg, msg.includes('暂无启用') ? 'warning' : 'success');
+          }
+        } else if (phase === 'error') {
+          setSyncing(false);
+          showToast(`同步失败：${msg || '请检查网络、代理或授权码设置'}`, 'error');
+        } else if (phase === 'idle') {
+          setSyncing(false);
+        } else {
+          setSyncing(true);
+        }
       } else if (event === 'event.otp_detected') {
-        showToast(`检测到验证码：${String(payload.code ?? '')}`);
+        showToast(`检测到验证码：${String(payload.code ?? '')}`, 'info');
       } else if (event === 'event.window_command') {
         if (payload.compose) {
           setComposeMode('new');
@@ -406,6 +460,46 @@ export default function App() {
     daemonCall('config.update', next).catch(() => {});
   };
 
+  const toggleSyncDeleteRemote = async () => {
+    if (!config) return;
+    const next: AppConfig = {
+      ...config,
+      sync_delete_remote: !config.sync_delete_remote,
+    };
+    setConfig(next);
+    try {
+      await daemonCall('config.update', next);
+      showToast(next.sync_delete_remote ? '已开启：彻底删除将同步删除远端邮件' : '已关闭：仅删除本地缓存');
+    } catch (e) {
+      showToast(`保存失败：${String(e)}`);
+    }
+  };
+
+  const toggleSyncDraftsRemote = async () => {
+    if (!config) return;
+    const next: AppConfig = {
+      ...config,
+      sync_drafts_remote: !config.sync_drafts_remote,
+    };
+    setConfig(next);
+    try {
+      await daemonCall('config.update', next);
+      showToast(next.sync_drafts_remote ? '已开启：保存草稿将同步到远端草稿箱' : '已关闭：草稿仅保存在本地');
+    } catch (e) {
+      showToast(`保存失败：${String(e)}`);
+    }
+  };
+
+  const handleDeleteDraft = async (draftId: string) => {
+    try {
+      await daemonCall('draft.delete', { draft_id: draftId });
+      showToast('已删除草稿');
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`删除草稿失败：${String(e)}`);
+    }
+  };
+
   const handleEmptyTrash = async () => {
     if (messages.length === 0) return;
     const ok = window.confirm(`确定要彻底清空「已删除」中的 ${messages.length} 封邮件吗？此操作无法撤销。`);
@@ -421,6 +515,22 @@ export default function App() {
       refreshMetaAndList();
     } catch (e) {
       showToast(`清空失败：${String(e)}`);
+    }
+  };
+
+  const handleRemoveAccount = async (acc: AccountSummary) => {
+    const ok = window.confirm(
+      `确定要移除账号「${acc.display_name || acc.email} (${acc.email})」吗？\n\n这会删除本地缓存的该账号邮件与系统凭据库中的授权信息，不会影响远端邮箱数据。`
+    );
+    if (!ok) return;
+    try {
+      await daemonCall('account.remove', { account_id: acc.id });
+      showToast(`已移除账号：${acc.email}`);
+      setSelectedId(null);
+      setThreadDetails([]);
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`移除账号失败：${String(e)}`);
     }
   };
 
@@ -488,9 +598,20 @@ export default function App() {
       >
         <div className="flex w-[216px] items-center justify-between px-3.5 pb-3 pt-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-xs font-bold text-white shadow-sm">
-              思
-            </div>
+            <button
+              onClick={triggerSync}
+              title={syncing ? '正在同步邮箱…' : '后台守护正常 · 点击立即同步'}
+              className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-xs font-bold text-white shadow-sm transition hover:opacity-95"
+            >
+              {syncing ? <RefreshCw className="h-4 w-4 animate-spin" /> : '思'}
+              {sidebarCollapsed && (
+                <span
+                  className={`absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white/90 dark:ring-[#221f28] ${
+                    syncing ? 'bg-amber-300' : 'bg-emerald-400'
+                  }`}
+                />
+              )}
+            </button>
             <div className={`whitespace-nowrap transition-opacity duration-200 ${sidebarCollapsed ? 'opacity-0' : 'opacity-100 delay-75'}`}>
               <div className="text-sm font-bold leading-none tracking-tight">SeeYouMail</div>
               <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
@@ -580,6 +701,17 @@ export default function App() {
             }}
           />
           <NavItem
+            active={scope === 'drafts'}
+            icon={<FileEdit className="h-4 w-4" />}
+            label="草稿箱"
+            badge={counts.drafts_count}
+            collapsed={sidebarCollapsed}
+            onClick={() => {
+              setScope('drafts');
+              setActiveFolderId(null);
+            }}
+          />
+          <NavItem
             active={scope === 'trash'}
             icon={<Trash2 className="h-4 w-4" />}
             label="已删除"
@@ -596,7 +728,10 @@ export default function App() {
           <div className="flex items-center justify-between whitespace-nowrap px-2 pb-1 text-[11px] font-medium text-slate-400">
             <span>邮箱账号</span>
             <button
-              onClick={() => setAccountModalOpen(true)}
+              onClick={() => {
+                setEditingAccount(null);
+                setAccountModalOpen(true);
+              }}
               className="rounded p-0.5 hover:bg-black/5 hover:text-brand-600 dark:hover:bg-white/10"
               title="添加邮箱账号"
             >
@@ -606,13 +741,38 @@ export default function App() {
 
           {accounts.map((acc) => (
             <div key={acc.id} className="mb-2">
-              <div className="flex items-center gap-2 whitespace-nowrap px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    acc.enabled ? 'bg-emerald-500' : 'bg-slate-400'
-                  }`}
-                />
-                <span className="truncate">{acc.display_name || acc.email}</span>
+              <div className="group flex items-center justify-between gap-1 whitespace-nowrap px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      acc.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                    }`}
+                  />
+                  <span className="truncate">{acc.display_name || acc.email}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditingAccount(acc);
+                      setAccountModalOpen(true);
+                    }}
+                    title={`编辑账号 ${acc.email}`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-black/5 hover:text-brand-600 dark:hover:bg-white/10 dark:hover:text-blue-400"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleRemoveAccount(acc);
+                    }}
+                    title={`删除账号 ${acc.email}`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
               <div className="ml-2 space-y-0.5">
                 {(foldersByAccount.get(acc.id) ?? []).map((f) => (
@@ -642,25 +802,33 @@ export default function App() {
           </div>
         </nav>
 
-        <div className="flex items-center justify-between overflow-hidden border-t border-slate-200/60 px-2.5 py-2.5 text-xs dark:border-slate-800/80">
+        <div className="flex flex-col gap-0.5 overflow-hidden border-t border-slate-200/60 px-2.5 py-2 text-xs dark:border-slate-800/80">
           <button
-            onClick={() => setAccountModalOpen(true)}
+            onClick={() => {
+              setEditingAccount(null);
+              setAccountModalOpen(true);
+            }}
             title="添加账号"
-            className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-lg py-1.5 text-slate-600 hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/5 ${
-              sidebarCollapsed ? 'hidden' : 'gap-1.5 px-2'
-            }`}
+            className="flex h-9 w-full items-center overflow-hidden rounded-xl text-slate-600 transition hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/10"
           >
-            <Plus className="h-3.5 w-3.5 shrink-0" />
-            <span>添加账号</span>
+            <span className="flex h-9 w-10 shrink-0 items-center justify-center">
+              <Plus className="h-4 w-4" />
+            </span>
+            <span className={`whitespace-nowrap transition-opacity duration-200 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-75'}`}>
+              添加账号
+            </span>
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
             title="设置与性能监控"
-            className={`flex h-9 w-10 shrink-0 items-center justify-center rounded-xl text-slate-500 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/10 ${
-              sidebarCollapsed ? 'mx-auto' : ''
-            }`}
+            className="flex h-9 w-full items-center overflow-hidden rounded-xl text-slate-600 transition hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/10"
           >
-            <Settings className="h-4 w-4" />
+            <span className="flex h-9 w-10 shrink-0 items-center justify-center">
+              <Settings className="h-4 w-4" />
+            </span>
+            <span className={`whitespace-nowrap transition-opacity duration-200 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-75'}`}>
+              设置
+            </span>
           </button>
         </div>
       </aside>
@@ -679,6 +847,46 @@ export default function App() {
               className="w-full rounded-xl border border-slate-200/80 bg-slate-100/80 py-1.5 pl-8 pr-3 text-xs outline-none placeholder:text-slate-400 focus:border-slate-400 focus:bg-white dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-100 dark:focus:bg-white/[0.1]"
             />
           </div>
+
+          {scope === 'trash' && (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50/70 px-2.5 py-1.5 text-[11px] dark:bg-rose-950/30">
+              <label className="flex cursor-pointer items-center gap-1.5 text-rose-700 dark:text-rose-200">
+                <input
+                  type="checkbox"
+                  checked={config?.sync_delete_remote ?? false}
+                  onChange={toggleSyncDeleteRemote}
+                  className="h-3.5 w-3.5 accent-rose-600"
+                />
+                <span>同步删除远端邮件</span>
+              </label>
+              {messages.length > 0 && (
+                <button
+                  onClick={handleEmptyTrash}
+                  className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700"
+                  title="彻底清空已删除邮件"
+                >
+                  清空已删除
+                </button>
+              )}
+            </div>
+          )}
+
+          {scope === 'drafts' && (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-blue-50/70 px-2.5 py-1.5 text-[11px] dark:bg-blue-950/30">
+              <label className="flex cursor-pointer items-center gap-1.5 text-blue-800 dark:text-blue-200">
+                <input
+                  type="checkbox"
+                  checked={config?.sync_drafts_remote ?? false}
+                  onChange={toggleSyncDraftsRemote}
+                  className="h-3.5 w-3.5 accent-brand-600"
+                />
+                <span>保存草稿同步到远端</span>
+              </label>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                {drafts.length} 份
+              </span>
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[11px]">
             <div className="flex gap-1">
@@ -703,15 +911,6 @@ export default function App() {
               ))}
             </div>
             <div className="flex items-center gap-1">
-              {scope === 'trash' && messages.length > 0 && (
-                <button
-                  onClick={handleEmptyTrash}
-                  className="mr-1 rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 dark:hover:bg-rose-900/60"
-                  title="彻底清空已删除邮件"
-                >
-                  清空已删除
-                </button>
-              )}
               <button
                 onClick={toggleViewMode}
                 title={threaded ? '当前：会话聚合（点击切换单封）' : '当前：单封平铺（点击切换会话）'}
@@ -731,7 +930,44 @@ export default function App() {
         </div>
 
         <div ref={listParentRef} className="relative flex-1 overflow-y-auto">
-          {messages.length === 0 ? (
+          {scope === 'drafts' ? (
+            drafts.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <FileEdit className="h-6 w-6 opacity-50" />
+                <span>草稿箱为空</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-white/[0.05]">
+                {drafts.map((d) => (
+                  <div
+                    key={d.id}
+                    className="group flex items-start justify-between gap-2 px-3.5 py-3 hover:bg-slate-50 dark:hover:bg-white/[0.04]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          {d.subject || '(无主题草稿)'}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-slate-400">
+                          {formatRelativeTime(d.updated_at)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        {d.text_body || '(空内容)'}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleDeleteDraft(d.id)}
+                      title="删除草稿"
+                      className="rounded p-1 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-slate-400">
               <FileEdit className="h-6 w-6 opacity-50" />
               <span>当前视图暂无邮件</span>
@@ -875,7 +1111,11 @@ export default function App() {
       <AccountModal
         open={accountModalOpen}
         providers={providers}
-        onClose={() => setAccountModalOpen(false)}
+        editingAccount={editingAccount}
+        onClose={() => {
+          setAccountModalOpen(false);
+          setEditingAccount(null);
+        }}
         onAdded={refreshMetaAndList}
         onToast={showToast}
       />
@@ -884,6 +1124,13 @@ export default function App() {
         <SettingsModal
           open={settingsOpen}
           config={config}
+          accounts={accounts}
+          onEditAccount={(acc) => {
+            setSettingsOpen(false);
+            setEditingAccount(acc);
+            setAccountModalOpen(true);
+          }}
+          onRemoveAccount={handleRemoveAccount}
           dataDir={dataDir}
           portable={portable}
           glassStyle={glassStyle}
@@ -913,10 +1160,44 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast feedback */}
-      {toast && !undoBanner && (
-        <div className="glass-pill fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-2xl px-4 py-2 text-xs font-medium text-slate-900 dark:text-white">
-          {toast}
+      {/* Theme-aware stacked Toast notifications */}
+      {toasts.length > 0 && (
+        <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex max-w-sm flex-col items-end gap-2">
+          {toasts.map((item) => {
+            const accent =
+              item.kind === 'success'
+                ? 'border-l-emerald-500 text-emerald-600 dark:text-emerald-400'
+                : item.kind === 'error'
+                  ? 'border-l-rose-500 text-rose-600 dark:text-rose-400'
+                  : item.kind === 'warning'
+                    ? 'border-l-amber-500 text-amber-600 dark:text-amber-400'
+                    : 'border-l-brand-500 text-brand-600 dark:text-blue-400';
+            const Icon =
+              item.kind === 'success'
+                ? CheckCircle2
+                : item.kind === 'error'
+                  ? AlertCircle
+                  : item.kind === 'warning'
+                    ? AlertTriangle
+                    : Info;
+            return (
+              <div
+                key={item.id}
+                className={`glass-pill toast-enter pointer-events-auto flex items-start gap-2.5 rounded-xl border-l-4 px-3.5 py-2.5 text-xs ${accent}`}
+              >
+                <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                <span className="max-w-[260px] break-words leading-relaxed text-slate-800 dark:text-slate-100">
+                  {item.text}
+                </span>
+                <button
+                  onClick={() => dismissToast(item.id)}
+                  className="ml-1 rounded p-0.5 text-slate-400 hover:bg-black/5 hover:text-slate-600 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

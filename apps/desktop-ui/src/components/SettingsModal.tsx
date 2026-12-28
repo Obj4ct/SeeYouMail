@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, HardDrive, RefreshCw, X } from 'lucide-react';
-import type { AppConfig, DaemonStatus } from '../types';
+import { Activity, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import type { AccountSummary, AppConfig, DaemonStatus } from '../types';
 import {
   daemonCall,
   formatBytes,
@@ -13,6 +13,9 @@ import {
 interface Props {
   open: boolean;
   config: AppConfig;
+  accounts: AccountSummary[];
+  onEditAccount: (acc: AccountSummary) => void;
+  onRemoveAccount: (acc: AccountSummary) => void;
   dataDir: string;
   portable: boolean;
   glassStyle: 'white-flow' | 'aurora' | 'minimal';
@@ -30,6 +33,9 @@ interface Props {
 export const SettingsModal: React.FC<Props> = ({
   open,
   config,
+  accounts,
+  onEditAccount,
+  onRemoveAccount,
   dataDir,
   portable,
   glassStyle,
@@ -276,19 +282,6 @@ export const SettingsModal: React.FC<Props> = ({
 
           <label className="flex items-center justify-between">
             <div>
-              <div className="font-semibold text-slate-900 dark:text-slate-100">删除邮件时同步删除远端邮箱邮件</div>
-              <div className="text-slate-600 dark:text-slate-300">彻底删除时调用 IMAP STORE +FLAGS (\Deleted) + EXPUNGE</div>
-            </div>
-            <input
-              type="checkbox"
-              checked={draft.sync_delete_remote}
-              onChange={(e) => setDraft({ ...draft, sync_delete_remote: e.target.checked })}
-              className="h-4 w-4 accent-brand-600"
-            />
-          </label>
-
-          <label className="flex items-center justify-between">
-            <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100">开机静默自启到托盘</div>
               <div className="text-slate-600 dark:text-slate-300">仅启动 2–5 MB 守护进程，绝不拉起 WebView2</div>
             </div>
@@ -299,6 +292,43 @@ export const SettingsModal: React.FC<Props> = ({
               className="h-4 w-4 accent-brand-600"
             />
           </label>
+
+          {/* Managed Accounts */}
+          {accounts.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="font-semibold text-slate-900 dark:text-slate-100">已添加账号</div>
+              <div className="divide-y divide-slate-200/70 overflow-hidden rounded-xl border border-slate-200/80 bg-white/70 dark:divide-white/10 dark:border-white/10 dark:bg-slate-800/50">
+                {accounts.map((acc) => (
+                  <div key={acc.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-slate-900 dark:text-slate-100">
+                        {acc.display_name || acc.email}
+                      </div>
+                      <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        {acc.email}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        onClick={() => onEditAccount(acc)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white/80 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-white dark:border-white/15 dark:bg-slate-700 dark:text-slate-100"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        编辑
+                      </button>
+                      <button
+                        onClick={() => onRemoveAccount(acc)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-100 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 text-slate-600 dark:border-white/10 dark:bg-slate-800/50 dark:text-slate-300">
             <div className="flex min-w-0 items-center gap-2">
