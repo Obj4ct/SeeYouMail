@@ -25,6 +25,7 @@ import {
   Star,
   Trash2,
   Undo2,
+  Users,
   X,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -90,6 +91,9 @@ export default function App() {
   const [floatingRail, setFloatingRail] = useState<boolean>(() => {
     return localStorage.getItem('seeyoumail.floatingRail') === 'true';
   });
+  const [groupByCorrespondent, setGroupByCorrespondent] = useState<boolean>(() => {
+    return localStorage.getItem('seeyoumail.groupByCorrespondent') === 'true';
+  });
   const [railHovered, setRailHovered] = useState(false);
   const [dataDir, setDataDir] = useState('');
   const [portable, setPortable] = useState(false);
@@ -121,6 +125,13 @@ export default function App() {
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [trashSelectMode, setTrashSelectMode] = useState(false);
+  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(new Set());
+  const [trashDeleteDialog, setTrashDeleteDialog] = useState<{
+    ids: string[];
+    label: string;
+    clearSelectionAfter?: boolean;
+  } | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(1);
@@ -166,6 +177,41 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('seeyoumail.floatingRail', String(floatingRail));
   }, [floatingRail]);
+
+  useEffect(() => {
+    localStorage.setItem('seeyoumail.groupByCorrespondent', String(groupByCorrespondent));
+  }, [groupByCorrespondent]);
+
+  const effectiveGrouping = groupByCorrespondent && !(scope === 'trash' && trashSelectMode);
+
+  const { displayedMessages, correspondentGroupIds } = useMemo(() => {
+    const groupMap = new Map<string, string[]>();
+    if (!effectiveGrouping) {
+      return { displayedMessages: messages, correspondentGroupIds: groupMap };
+    }
+    const items: MessageListItem[] = [];
+    const keyToIndex = new Map<string, number>();
+    for (const msg of messages) {
+      const addrKey = (msg.from_addr || msg.from_name || '').toLowerCase().trim();
+      const groupKey = `${msg.account_id}::${addrKey}`;
+      const existingIdx = keyToIndex.get(groupKey);
+      if (existingIdx === undefined) {
+        keyToIndex.set(groupKey, items.length);
+        items.push({ ...msg });
+        groupMap.set(msg.id, [msg.id]);
+      } else {
+        const rep = items[existingIdx];
+        const ids = groupMap.get(rep.id)!;
+        ids.push(msg.id);
+        rep.thread_count = (rep.thread_count || 1) + (msg.thread_count || 1);
+        if (!msg.is_read) rep.is_read = false;
+        if (msg.has_attachments) rep.has_attachments = true;
+        if (msg.is_starred) rep.is_starred = true;
+        if (msg.is_set_aside) rep.is_set_aside = true;
+      }
+    }
+    return { displayedMessages: items, correspondentGroupIds: groupMap };
+  }, [messages, effectiveGrouping]);
 
   // Theme application
   useEffect(() => {
@@ -250,8 +296,14 @@ export default function App() {
     }
     let cancelled = false;
     (async () => {
+      const groupIds = effectiveGrouping ? correspondentGroupIds.get(selectedId) : undefined;
       const item = messages.find((m) => m.id === selectedId);
-      if (threaded && item && item.thread_count > 1) {
+      if (groupIds && groupIds.length > 1) {
+        const slice = groupIds.slice(0, 20);
+        const results = await Promise.all(slice.map((id) => getMessageDetail(id)));
+        const valid = results.filter((d): d is MessageDetail => Boolean(d));
+        if (!cancelled) setThreadDetails(valid);
+      } else if (threaded && item && item.thread_count > 1) {
         const list = await getThreadMessages(item.thread_key);
         if (!cancelled) setThreadDetails(list);
       } else {
@@ -265,7 +317,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, messages, threaded]);
+  }, [selectedId, messages, threaded, effectiveGrouping, correspondentGroupIds]);
 
   // Subscribe to daemon real-time events
   useEffect(() => {
@@ -424,7 +476,7 @@ export default function App() {
   ]);
 
   const rowVirtualizer = useVirtualizer({
-    count: messages.length,
+    count: displayedMessages.length,
     getScrollElement: () => listParentRef.current,
     estimateSize: () => (compact ? 64 : 88),
     overscan: 8,
@@ -450,6 +502,16 @@ export default function App() {
     daemonCall('config.update', next).catch(() => {});
   };
 
+  const toggleGroupByCorrespondent = () => {
+    setGroupByCorrespondent((prev) => {
+      const next = !prev;
+      showToast(
+        next ? '已开启：相同发件人/收件人自动合并' : '已关闭：按单封或主题会话显示'
+      );
+      return next;
+    });
+  };
+
   const toggleDensity = async () => {
     if (!config) return;
     const next: AppConfig = {
@@ -460,33 +522,101 @@ export default function App() {
     daemonCall('config.update', next).catch(() => {});
   };
 
-  const toggleSyncDeleteRemote = async () => {
+  const updateSyncDraftsRemote = async (syncDraftsRemote: boolean) => {
     if (!config) return;
     const next: AppConfig = {
       ...config,
-      sync_delete_remote: !config.sync_delete_remote,
+      sync_drafts_remote: syncDraftsRemote,
     };
     setConfig(next);
     try {
       await daemonCall('config.update', next);
-      showToast(next.sync_delete_remote ? '已开启：彻底删除将同步删除远端邮件' : '已关闭：仅删除本地缓存');
     } catch (e) {
-      showToast(`保存失败：${String(e)}`);
+      showToast(`保存草稿同步偏好失败：${String(e)}`);
     }
   };
 
-  const toggleSyncDraftsRemote = async () => {
-    if (!config) return;
-    const next: AppConfig = {
-      ...config,
-      sync_drafts_remote: !config.sync_drafts_remote,
-    };
-    setConfig(next);
+  useEffect(() => {
+    if (scope !== 'trash') {
+      setTrashSelectMode(false);
+      setSelectedTrashIds(new Set());
+    }
+  }, [scope]);
+
+  useEffect(() => {
+    if (scope !== 'trash') return;
+    const validIds = new Set(messages.map((m) => m.id));
+    setSelectedTrashIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [scope, messages]);
+
+  const toggleTrashSelect = (id: string) => {
+    setSelectedTrashIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllTrash = () => {
+    if (selectedTrashIds.size === messages.length && messages.length > 0) {
+      setSelectedTrashIds(new Set());
+    } else {
+      setSelectedTrashIds(new Set(messages.map((m) => m.id)));
+    }
+  };
+
+  const requestTrashDelete = (ids: string[], label: string, clearSelectionAfter = false) => {
+    if (ids.length === 0) return;
+    setTrashDeleteDialog({ ids, label, clearSelectionAfter });
+  };
+
+  const handleConfirmTrashDelete = async (syncRemote: boolean) => {
+    if (!trashDeleteDialog) return;
+    const { ids, clearSelectionAfter } = trashDeleteDialog;
+    setTrashDeleteDialog(null);
     try {
-      await daemonCall('config.update', next);
-      showToast(next.sync_drafts_remote ? '已开启：保存草稿将同步到远端草稿箱' : '已关闭：草稿仅保存在本地');
+      await daemonCall('message.delete', {
+        message_ids: ids,
+        permanent: true,
+        sync_remote: syncRemote,
+      });
+      if (selectedId && ids.includes(selectedId)) {
+        setSelectedId(null);
+        setThreadDetails([]);
+      }
+      if (clearSelectionAfter) {
+        setSelectedTrashIds(new Set());
+        setTrashSelectMode(false);
+      } else {
+        setSelectedTrashIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      }
+      showToast(
+        syncRemote
+          ? `已彻底删除 ${ids.length} 封邮件（同步删除远端）`
+          : `已仅删除本地 ${ids.length} 封邮件`
+      );
+      refreshMetaAndList();
     } catch (e) {
-      showToast(`保存失败：${String(e)}`);
+      showToast(`删除失败：${String(e)}`);
     }
   };
 
@@ -500,22 +630,13 @@ export default function App() {
     }
   };
 
-  const handleEmptyTrash = async () => {
+  const handleEmptyTrash = () => {
     if (messages.length === 0) return;
-    const ok = window.confirm(`确定要彻底清空「已删除」中的 ${messages.length} 封邮件吗？此操作无法撤销。`);
-    if (!ok) return;
-    try {
-      await daemonCall('message.delete', {
-        message_ids: messages.map((m) => m.id),
-        permanent: true,
-      });
-      setSelectedId(null);
-      setThreadDetails([]);
-      showToast('已清空「已删除」邮件');
-      refreshMetaAndList();
-    } catch (e) {
-      showToast(`清空失败：${String(e)}`);
-    }
+    requestTrashDelete(
+      messages.map((m) => m.id),
+      `「已删除」中的全部 ${messages.length} 封邮件`,
+      true
+    );
   };
 
   const handleRemoveAccount = async (acc: AccountSummary) => {
@@ -849,40 +970,79 @@ export default function App() {
           </div>
 
           {scope === 'trash' && (
-            <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50/70 px-2.5 py-1.5 text-[11px] dark:bg-rose-950/30">
-              <label className="flex cursor-pointer items-center gap-1.5 text-rose-700 dark:text-rose-200">
-                <input
-                  type="checkbox"
-                  checked={config?.sync_delete_remote ?? false}
-                  onChange={toggleSyncDeleteRemote}
-                  className="h-3.5 w-3.5 accent-rose-600"
-                />
-                <span>同步删除远端邮件</span>
-              </label>
-              {messages.length > 0 && (
-                <button
-                  onClick={handleEmptyTrash}
-                  className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700"
-                  title="彻底清空已删除邮件"
-                >
-                  清空已删除
-                </button>
+            <div className="space-y-1.5 rounded-xl bg-rose-50/70 px-2.5 py-2 text-[11px] dark:bg-rose-950/30">
+              {trashSelectMode ? (
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-rose-700 dark:text-rose-200">
+                    <input
+                      type="checkbox"
+                      checked={messages.length > 0 && selectedTrashIds.size === messages.length}
+                      onChange={toggleSelectAllTrash}
+                      className="h-3.5 w-3.5 accent-rose-600"
+                    />
+                    <span>已选 {selectedTrashIds.size} 封</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        requestTrashDelete(
+                          Array.from(selectedTrashIds),
+                          `选中的 ${selectedTrashIds.size} 封邮件`,
+                          true
+                        )
+                      }
+                      disabled={selectedTrashIds.size === 0}
+                      className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-40"
+                    >
+                      删除所选
+                    </button>
+                    <button
+                      onClick={() => {
+                        setTrashSelectMode(false);
+                        setSelectedTrashIds(new Set());
+                      }}
+                      className="rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-rose-900 dark:bg-slate-900 dark:text-slate-300"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-rose-700 dark:text-rose-200">
+                    删除时可选择同步远端或仅本地
+                  </span>
+                  {messages.length > 0 && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        onClick={() => {
+                          setTrashSelectMode(true);
+                          setSelectedTrashIds(new Set());
+                        }}
+                        className="rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200"
+                      >
+                        多选
+                      </button>
+                      <button
+                        onClick={handleEmptyTrash}
+                        className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700"
+                        title="彻底清空已删除邮件"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
 
           {scope === 'drafts' && (
             <div className="flex items-center justify-between gap-2 rounded-xl bg-blue-50/70 px-2.5 py-1.5 text-[11px] dark:bg-blue-950/30">
-              <label className="flex cursor-pointer items-center gap-1.5 text-blue-800 dark:text-blue-200">
-                <input
-                  type="checkbox"
-                  checked={config?.sync_drafts_remote ?? false}
-                  onChange={toggleSyncDraftsRemote}
-                  className="h-3.5 w-3.5 accent-brand-600"
-                />
-                <span>保存草稿同步到远端</span>
-              </label>
-              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+              <span className="text-blue-800 dark:text-blue-200">
+                可在写邮件时选择是否同步草稿到远端
+              </span>
+              <span className="shrink-0 text-[10px] text-slate-500 dark:text-slate-400">
                 {drafts.length} 份
               </span>
             </div>
@@ -911,6 +1071,21 @@ export default function App() {
               ))}
             </div>
             <div className="flex items-center gap-1">
+              <button
+                onClick={toggleGroupByCorrespondent}
+                title={
+                  groupByCorrespondent
+                    ? '当前：已合并相同发件人/收件人（点击取消）'
+                    : '合并相同发件人/收件人'
+                }
+                className={`rounded p-1 transition ${
+                  groupByCorrespondent
+                    ? 'bg-brand-600/15 text-brand-600 dark:bg-brand-500/25 dark:text-blue-300'
+                    : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+              </button>
               <button
                 onClick={toggleViewMode}
                 title={threaded ? '当前：会话聚合（点击切换单封）' : '当前：单封平铺（点击切换会话）'}
@@ -981,12 +1156,20 @@ export default function App() {
               }}
             >
               {rowVirtualizer.getVirtualItems().map((vRow) => {
-                const msg = messages[vRow.index];
+                const msg = displayedMessages[vRow.index];
+                if (!msg) return null;
                 const selected = msg.id === selectedId;
+                const trashChecked = selectedTrashIds.has(msg.id);
                 return (
                   <button
                     key={msg.id}
-                    onClick={() => setSelectedId(msg.id)}
+                    onClick={() => {
+                      if (scope === 'trash' && trashSelectMode) {
+                        toggleTrashSelect(msg.id);
+                      } else {
+                        setSelectedId(msg.id);
+                      }
+                    }}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -995,21 +1178,33 @@ export default function App() {
                       height: `${vRow.size}px`,
                       transform: `translateY(${vRow.start}px)`,
                     }}
-                    className={`relative flex items-center gap-3 border-b border-slate-100 px-3.5 text-left transition dark:border-white/[0.05] ${
+                    className={`group relative flex items-center gap-3 border-b border-slate-100 px-3.5 text-left transition dark:border-white/[0.05] ${
                       selected
                         ? 'row-selected'
-                        : 'hover:bg-slate-50 dark:hover:bg-white/[0.04]'
+                        : trashChecked && trashSelectMode
+                          ? 'bg-rose-50/60 dark:bg-rose-950/20'
+                          : 'hover:bg-slate-50 dark:hover:bg-white/[0.04]'
                     }`}
                   >
-                    {!msg.is_read && (
+                    {!msg.is_read && !(scope === 'trash' && trashSelectMode) && (
                       <span className="absolute left-1 top-3 bottom-3 w-[3px] rounded-full bg-brand-500" />
                     )}
-                    <div
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white shadow-sm"
-                      style={{ backgroundColor: avatarColor(msg.from_addr || msg.from_name) }}
-                    >
-                      {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
-                    </div>
+                    {scope === 'trash' && trashSelectMode ? (
+                      <input
+                        type="checkbox"
+                        checked={trashChecked}
+                        onChange={() => toggleTrashSelect(msg.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="h-4 w-4 shrink-0 accent-rose-600"
+                      />
+                    ) : (
+                      <div
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white shadow-sm"
+                        style={{ backgroundColor: avatarColor(msg.from_addr || msg.from_name) }}
+                      >
+                        {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+                      </div>
+                    )}
                     <div className="min-w-0 flex-1">
                     <div className="flex w-full items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
@@ -1065,6 +1260,27 @@ export default function App() {
                       </div>
                     )}
                     </div>
+                    {scope === 'trash' && !trashSelectMode && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        title="彻底删除此邮件"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
+                          }
+                        }}
+                        className="shrink-0 rounded-lg p-1.5 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -1079,6 +1295,7 @@ export default function App() {
           messages={threadDetails}
           isDark={isDark}
           isTrashView={scope === 'trash'}
+          onRequestTrashDelete={(ids, label) => requestTrashDelete(ids, label)}
           onReply={(msg, mode) => {
             setComposeMode(mode);
             setComposeReplyTo(msg);
@@ -1096,6 +1313,8 @@ export default function App() {
         accounts={accounts}
         replyTo={composeReplyTo}
         mode={composeMode}
+        syncDraftsRemote={config?.sync_drafts_remote ?? false}
+        onToggleSyncDraftsRemote={updateSyncDraftsRemote}
         onClose={() => setComposeOpen(false)}
         onEnqueued={(outboxId, undoSecs) => {
           if (undoSecs > 0) {
@@ -1146,6 +1365,47 @@ export default function App() {
         />
       )}
 
+      {/* Trash permanent delete confirmation dialog */}
+      {trashDeleteDialog && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm overflow-hidden rounded-2xl glass-modal p-5">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400">
+                <Trash2 className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  选择删除方式
+                </h3>
+                <p className="mt-1 break-words text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  即将彻底删除 {trashDeleteDialog.label}。请选择是否同时删除远端邮箱服务器上的邮件，删除后无法撤销。
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                onClick={() => handleConfirmTrashDelete(true)}
+                className="w-full rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-rose-700"
+              >
+                同时删除远端
+              </button>
+              <button
+                onClick={() => handleConfirmTrashDelete(false)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                仅删除本地
+              </button>
+              <button
+                onClick={() => setTrashDeleteDialog(null)}
+                className="w-full rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Undo-send bar */}
       {undoBanner && (
         <div className="glass-pill fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-2xl px-4 py-2.5 text-xs text-slate-900 dark:text-white">
@@ -1160,9 +1420,13 @@ export default function App() {
         </div>
       )}
 
-      {/* Theme-aware stacked Toast notifications */}
+      {/* Theme-aware stacked Toast notifications centered in the app window */}
       {toasts.length > 0 && (
-        <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex max-w-sm flex-col items-end gap-2">
+        <div
+          className={`pointer-events-none fixed left-1/2 z-[60] flex max-w-md -translate-x-1/2 flex-col items-center gap-2 ${
+            undoBanner ? 'bottom-16' : 'bottom-6'
+          }`}
+        >
           {toasts.map((item) => {
             const accent =
               item.kind === 'success'

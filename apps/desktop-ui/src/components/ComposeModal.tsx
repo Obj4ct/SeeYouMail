@@ -10,6 +10,8 @@ interface Props {
   accounts: AccountSummary[];
   replyTo?: MessageDetail | null;
   mode?: 'new' | 'reply' | 'replyAll' | 'forward';
+  syncDraftsRemote?: boolean;
+  onToggleSyncDraftsRemote?: (value: boolean) => void;
   onClose: () => void;
   onEnqueued: (outboxId: string, undoSecs: number) => void;
   onToast: (text: string) => void;
@@ -20,6 +22,8 @@ export const ComposeModal: React.FC<Props> = ({
   accounts,
   replyTo,
   mode = 'new',
+  syncDraftsRemote = false,
+  onToggleSyncDraftsRemote,
   onClose,
   onEnqueued,
   onToast,
@@ -30,10 +34,12 @@ export const ComposeModal: React.FC<Props> = ({
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<PickedFile[]>([]);
+  const [saveDraftRemote, setSaveDraftRemote] = useState(syncDraftsRemote);
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setSaveDraftRemote(syncDraftsRemote);
     const defaultAcc = accounts.find((a) => a.enabled)?.id ?? accounts[0]?.id ?? '';
     setAccountId(replyTo?.account_id || defaultAcc);
 
@@ -54,7 +60,7 @@ export const ComposeModal: React.FC<Props> = ({
       setBody('');
     }
     setAttachments([]);
-  }, [open, replyTo, mode, accounts]);
+  }, [open, replyTo, mode, accounts, syncDraftsRemote]);
 
   if (!open) return null;
 
@@ -104,8 +110,9 @@ export const ComposeModal: React.FC<Props> = ({
           content_id: null,
           is_inline: false,
         })),
+        sync_remote: saveDraftRemote,
       });
-      onToast('已保存到草稿箱');
+      onToast(saveDraftRemote ? '已保存草稿并同步到远端' : '已保存到本地草稿箱');
     } catch (e) {
       onToast(`保存草稿失败：${String(e)}`);
     }
@@ -265,6 +272,22 @@ export const ComposeModal: React.FC<Props> = ({
             >
               存为草稿
             </button>
+            <label
+              className="ml-1 inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              title="勾选后，点击「存为草稿」会同时同步到邮箱远端草稿箱"
+            >
+              <input
+                type="checkbox"
+                checked={saveDraftRemote}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setSaveDraftRemote(next);
+                  onToggleSyncDraftsRemote?.(next);
+                }}
+                className="h-3.5 w-3.5 accent-brand-600"
+              />
+              <span>同步到远端</span>
+            </label>
           </div>
           <div className="flex items-center gap-2">
             <button

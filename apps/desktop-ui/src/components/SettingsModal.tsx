@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import { Activity, FileDown, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
 import type { AccountSummary, AppConfig, DaemonStatus } from '../types';
 import {
   daemonCall,
+  exportDiagnosticLogs,
   formatBytes,
   getDaemonStatus,
   pickFolder,
@@ -104,6 +105,18 @@ export const SettingsModal: React.FC<Props> = ({
       onToast(`检查更新失败：${String(e)}`);
     } finally {
       setChecking(false);
+    }
+  };
+
+  const handleExportLogs = async () => {
+    try {
+      const dir = await pickFolder('选择诊断日志包 (.zip) 的保存目录');
+      if (!dir) return;
+      const zipPath = await exportDiagnosticLogs(dir);
+      onToast(`已导出诊断日志：${zipPath}`);
+      await revealInExplorer(zipPath);
+    } catch (e) {
+      onToast(`导出日志失败：${String(e)}`);
     }
   };
 
@@ -355,14 +368,24 @@ export const SettingsModal: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center justify-between border-t border-slate-200/80 px-5 py-3 dark:border-slate-800">
-          <button
-            onClick={handleCheckUpdate}
-            disabled={checking}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
-            检查更新
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleCheckUpdate}
+              disabled={checking}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
+              检查更新
+            </button>
+            <button
+              onClick={handleExportLogs}
+              title="打包导出脱敏后的运行日志与环境信息（不含任何密码或授权码）"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              导出日志
+            </button>
+          </div>
           <div className="flex gap-2">
             <button onClick={handleCancel} className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-900/5 dark:text-slate-300 dark:hover:bg-slate-800">
               取消

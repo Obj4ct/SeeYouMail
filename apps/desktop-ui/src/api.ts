@@ -181,6 +181,11 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke('reveal_in_explorer', { path });
 }
 
+export async function exportDiagnosticLogs(targetDir: string): Promise<string> {
+  if (!isTauri()) throw new Error('仅支持在桌面客户端内导出诊断日志');
+  return invoke<string>('export_diagnostic_logs', { targetDir });
+}
+
 export async function setWindowGlass(dark: boolean, opacity: number): Promise<void> {
   if (!isTauri()) return;
   const clamped = Math.max(0, Math.min(255, Math.round(opacity)));

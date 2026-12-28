@@ -35,6 +35,7 @@ export const AccountModal: React.FC<Props> = ({
   const [proxyMode, setProxyMode] = useState<ProxyMode>('direct');
   const [proxyUrl, setProxyUrl] = useState('socks5://127.0.0.1:7890');
   const [oauthClientId, setOauthClientId] = useState('');
+  const [oauthClientSecret, setOauthClientSecret] = useState('');
   const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
   const [syncDays, setSyncDays] = useState(90);
   const [enabled, setEnabled] = useState(true);
@@ -42,6 +43,7 @@ export const AccountModal: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
 
   const selectedPreset = providers.find((p) => p.id === providerId);
+  const hasDefaultClientId = Boolean(selectedPreset?.oauth?.default_client_id?.trim());
 
   useEffect(() => {
     if (!open) return;
@@ -67,6 +69,7 @@ export const AccountModal: React.FC<Props> = ({
       setPassword('');
       setSyncDays(90);
       setEnabled(true);
+      setOauthClientSecret('');
       setOauthSessionId(null);
     }
   }, [open, editingAccount]);
@@ -127,11 +130,18 @@ export const AccountModal: React.FC<Props> = ({
   };
 
   const handleStartOAuth = async () => {
+    const trimmedClientId = oauthClientId.trim();
+    if (!trimmedClientId && !hasDefaultClientId) {
+      onToast('请先填写 OAuth Client ID（当前服务商未内置默认应用）');
+      return;
+    }
+    const trimmedClientSecret = oauthClientSecret.trim();
     try {
       const res = await daemonCall<{ session_id: string }>('oauth.start', {
         provider_id: providerId,
         email_hint: email,
-        client_id: oauthClientId,
+        client_id: trimmedClientId,
+        client_secret: trimmedClientSecret || null,
         proxy_mode: proxyMode,
         proxy_url: proxyMode === 'custom' ? proxyUrl : null,
       });
@@ -286,11 +296,31 @@ export const AccountModal: React.FC<Props> = ({
           ) : (
             <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
               <label className="block space-y-1">
-                <span className="text-slate-500">OAuth Client ID（自定义应用可选填）</span>
+                <span className="text-slate-500">
+                  {hasDefaultClientId
+                    ? 'OAuth Client ID（自定义应用可选填）'
+                    : 'OAuth Client ID（必填，当前未内置默认应用）'}
+                </span>
                 <input
                   value={oauthClientId}
                   onChange={(e) => setOauthClientId(e.target.value)}
-                  placeholder="留空则使用内置默认 Client ID"
+                  placeholder={
+                    hasDefaultClientId
+                      ? '留空则使用内置默认 Client ID'
+                      : '请填写你的 OAuth 2.0 客户端 ID'
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-1.5 text-xs outline-none focus:border-brand-500 dark:border-slate-700"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-slate-500">
+                  OAuth Client Secret（可选，Google 桌面应用通常需要填写）
+                </span>
+                <input
+                  type="password"
+                  value={oauthClientSecret}
+                  onChange={(e) => setOauthClientSecret(e.target.value)}
+                  placeholder="如需 Client Secret，请粘贴在此处"
                   className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-1.5 text-xs outline-none focus:border-brand-500 dark:border-slate-700"
                 />
               </label>

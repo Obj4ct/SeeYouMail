@@ -15,10 +15,13 @@ use seeyoumail_core::{
     load_config,
     providers::{ProviderPreset, ProviderRegistry},
 };
-use seeyoumail_platform::{open_path_default, open_url_in_browser, set_clipboard_text, StoragePaths};
+use seeyoumail_platform::{
+    ipc_pipe_name, open_path_default, open_url_in_browser, set_clipboard_text, SingleInstanceGuard,
+    StoragePaths,
+};
 use seeyoumail_proto::{
-    methods, AccountSummary, AppConfig, UiClosingParams, UiHelloParams, UiHeartbeatParams,
-    UiLifecycleState,
+    methods, AccountSummary, AppConfig, RpcPacket, ShowWindowParams, UiClosingParams,
+    UiHelloParams, UiHeartbeatParams, UiLifecycleState,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -348,6 +351,79 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn export_diagnostic_logs(
+    state: State<'_, Arc<AppState>>,
+    target_dir: String,
+) -> Result<String, String> {
+    use std::io::Write;
+    let out_dir = std::path::PathBuf::from(target_dir.trim());
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let zip_path = out_dir.join(format!("SeeYouMail-Logs-{ts}.zip"));
+    let file = std::fs::File::create(&zip_path).map_err(|e| format!("创建日志包失败: {e}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    // Include sanitized diagnostic summary (NO passwords, auth codes, or OAuth tokens)
+    let cfg = load_config(&state.paths.config_path());
+    let summary = format!(
+        "SeeYouMail Diagnostic Report\n\
+         Version: {}\n\
+         OS: {}\n\
+         Portable: {}\n\
+         DataDir: {}\n\
+         Theme: {}\n\
+         CloseGraceSecs: {}\n\
+         SyncDeleteRemote: {}\n\
+         SyncDraftsRemote: {}\n\
+         ExportedAtUnix: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        state.paths.portable,
+        state.paths.data_dir.display(),
+        cfg.theme,
+        cfg.close_grace_secs,
+        cfg.sync_delete_remote,
+        cfg.sync_drafts_remote,
+        ts
+    );
+    zip.start_file("system-info.txt", opts)
+        .map_err(|e| e.to_string())?;
+    zip.write_all(summary.as_bytes()).map_err(|e| e.to_string())?;
+
+    // Bundle all rolling log files from <DataDir>/logs/
+    let log_dir = state.paths.logs_dir();
+    let mut log_count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if zip.start_file(format!("logs/{name}"), opts).is_ok() {
+                            let _ = zip.write_all(&bytes);
+                            log_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if log_count == 0 {
+        let _ = zip.start_file("logs/README.txt", opts);
+        let _ = zip.write_all("当前暂无守护进程日志文件产生（仅包含 system-info.txt）。\n".as_bytes());
+    }
+
+    zip.finish().map_err(|e| format!("完成日志打包失败: {e}"))?;
+    Ok(zip_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn set_window_glass(app: AppHandle, dark: bool, opacity: u8) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -420,11 +496,59 @@ fn parse_startup_args() -> StartupArgs {
     }
 }
 
+const UI_SINGLE_INSTANCE_MUTEX: &str = r"Local\SeeYouMail-UI-SingleInstance";
+
+async fn notify_running_ui_via_daemon(startup_args: &StartupArgs) {
+    let pipe = ipc_pipe_name();
+    #[cfg(windows)]
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        if let Ok(mut client) = ClientOptions::new().open(&pipe) {
+            let packet = RpcPacket::request(
+                1,
+                methods::WINDOW_SHOW_OR_FOCUS,
+                serde_json::to_value(ShowWindowParams {
+                    open_message_id: startup_args.open_message_id.clone(),
+                    compose: startup_args.compose,
+                })
+                .unwrap_or(Value::Null),
+            );
+            if let Ok(frame) = seeyoumail_proto::encode_frame(&packet) {
+                let _ = client.write_all(&frame).await;
+                let _ = client.flush().await;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe, startup_args);
+    }
+}
+
 fn main() {
+    let startup_args = parse_startup_args();
+
+    // Kernel-level single-instance lock: no matter how many times the user clicks the tray icon
+    // or launches seeyoumail-ui.exe, only one UI process can ever exist.
+    let _ui_instance_guard = match SingleInstanceGuard::try_acquire(UI_SINGLE_INSTANCE_MUTEX) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+            {
+                rt.block_on(notify_running_ui_via_daemon(&startup_args));
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+
     let paths = StoragePaths::resolve().expect("failed to resolve storage paths");
     let blobs = BlobStore::new(paths.blobs_dir()).expect("failed to open blob store");
     let initial_cfg = load_config(&paths.config_path());
-    let startup_args = parse_startup_args();
 
     let state = Arc::new(AppState {
         paths: paths.clone(),
@@ -555,6 +679,7 @@ fn main() {
             pick_folder,
             set_custom_data_dir,
             reveal_in_explorer,
+            export_diagnostic_logs,
             set_window_glass,
             cancel_delayed_exit,
             show_main_window,

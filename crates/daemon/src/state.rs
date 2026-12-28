@@ -42,6 +42,7 @@ pub struct DaemonState {
     pub shutdown_notify: Notify,
     pub trigger_sync: Notify,
     pub oauth_sessions: Mutex<HashMap<String, OAuthSessionState>>,
+    pub last_ui_spawn: Mutex<Option<Instant>>,
 }
 
 impl DaemonState {
@@ -71,6 +72,7 @@ impl DaemonState {
             shutdown_notify: Notify::new(),
             trigger_sync: Notify::new(),
             oauth_sessions: Mutex::new(HashMap::new()),
+            last_ui_spawn: Mutex::new(None),
         }
     }
 
@@ -118,20 +120,34 @@ impl DaemonState {
     pub fn request_ui_window(&self, open_message_id: Option<String>, compose: bool) {
         if self.ui_clients.load(Ordering::Relaxed) > 0 {
             emit_window_cmd(&self.event_tx, open_message_id, compose);
-        } else {
-            let ui_exe = self.paths.sibling_exe(UI_EXE_NAME);
-            if ui_exe.exists() {
-                let mut args: Vec<String> = Vec::new();
-                if let Some(mid) = open_message_id {
-                    args.push("--open-message".to_string());
-                    args.push(mid);
+            return;
+        }
+
+        // Prevent rapid double-clicks on tray/notifications from spawning duplicate UI processes
+        // before the first UI instance finishes connecting over Named Pipe.
+        {
+            let mut last = self.last_ui_spawn.lock().unwrap();
+            if let Some(prev) = *last {
+                if prev.elapsed() < std::time::Duration::from_millis(1500) {
+                    emit_window_cmd(&self.event_tx, open_message_id, compose);
+                    return;
                 }
-                if compose {
-                    args.push("--compose".to_string());
-                }
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _ = spawn_ui_process(&ui_exe, &refs);
             }
+            *last = Some(Instant::now());
+        }
+
+        let ui_exe = self.paths.sibling_exe(UI_EXE_NAME);
+        if ui_exe.exists() {
+            let mut args: Vec<String> = Vec::new();
+            if let Some(mid) = open_message_id {
+                args.push("--open-message".to_string());
+                args.push(mid);
+            }
+            if compose {
+                args.push("--compose".to_string());
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = spawn_ui_process(&ui_exe, &refs);
         }
     }
 }

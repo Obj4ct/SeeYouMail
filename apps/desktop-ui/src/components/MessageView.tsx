@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -27,6 +29,7 @@ interface Props {
   messages: MessageDetail[];
   isDark: boolean;
   isTrashView?: boolean;
+  onRequestTrashDelete?: (messageIds: string[], label: string) => void;
   onReply: (msg: MessageDetail, mode: 'reply' | 'replyAll' | 'forward') => void;
   onRefresh: () => void;
   onToast: (text: string) => void;
@@ -36,14 +39,39 @@ export const MessageView: React.FC<Props> = ({
   messages,
   isDark,
   isTrashView = false,
+  onRequestTrashDelete,
   onReply,
   onRefresh,
   onToast,
 }) => {
   const [allowOnceIds, setAllowOnceIds] = useState<Set<string>>(new Set());
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
 
-  const primary = messages[messages.length - 1];
+  const isSingle = messages.length === 1;
+  const primary = messages[0];
+
+  useEffect(() => {
+    if (messages.length === 0) {
+      setExpandedIds(new Set());
+    } else if (messages.length === 1) {
+      setExpandedIds(new Set([messages[0].id]));
+    } else {
+      setExpandedIds(new Set([messages[0].id]));
+    }
+  }, [messages]);
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
 
   const handleCopyOtp = async (code: string) => {
     await copyText(code);
@@ -95,6 +123,10 @@ export const MessageView: React.FC<Props> = ({
   const handleDelete = async (msg: MessageDetail) => {
     try {
       if (isTrashView) {
+        if (onRequestTrashDelete) {
+          onRequestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
+          return;
+        }
         const ok = window.confirm('确定要彻底删除这封邮件吗？此操作无法撤销。');
         if (!ok) return;
       }
@@ -221,14 +253,22 @@ export const MessageView: React.FC<Props> = ({
       </div>
 
       {/* Conversation Stack */}
-      <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+      <div
+        className={`flex-1 space-y-3 overflow-y-auto px-6 py-5 ${
+          isSingle ? 'flex flex-col' : ''
+        }`}
+      >
         {messages.map((msg) => {
           const allowOnce = allowOnceIds.has(msg.id);
+          const expanded = isSingle || expandedIds.has(msg.id);
           return (
             <EmailCard
               key={msg.id}
               msg={msg}
               isDark={isDark}
+              isSingle={isSingle}
+              expanded={expanded}
+              onToggleExpand={() => toggleExpand(msg.id)}
               allowOnce={allowOnce}
               onLoadImagesOnce={() =>
                 setAllowOnceIds((prev) => new Set(prev).add(msg.id))
@@ -246,11 +286,24 @@ export const MessageView: React.FC<Props> = ({
 const EmailCard: React.FC<{
   msg: MessageDetail;
   isDark: boolean;
+  isSingle: boolean;
+  expanded: boolean;
+  onToggleExpand: () => void;
   allowOnce: boolean;
   onLoadImagesOnce: () => void;
   onTrustSender: () => void;
   onDownloadAttachment: (id: string) => void;
-}> = ({ msg, isDark, allowOnce, onLoadImagesOnce, onTrustSender, onDownloadAttachment }) => {
+}> = ({
+  msg,
+  isDark,
+  isSingle,
+  expanded,
+  onToggleExpand,
+  allowOnce,
+  onLoadImagesOnce,
+  onTrustSender,
+  onDownloadAttachment,
+}) => {
   const hasBlockedImages = msg.html_sanitized.includes('data-blocked-src=');
   const hasBlockedTrackers = msg.html_sanitized.includes('data-blocked-tracker=');
 
@@ -282,82 +335,117 @@ const EmailCard: React.FC<{
   const nonInlineAttachments = msg.attachments.filter((a) => !a.is_inline);
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-slate-200/70 bg-white shadow-sm dark:border-white/[0.07] dark:bg-[#1a1a1e]">
+    <div
+      className={`flex shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200/70 bg-white shadow-sm dark:border-white/[0.07] dark:bg-[#1a1a1e] ${
+        isSingle ? 'min-h-0 flex-1 shrink' : ''
+      }`}
+    >
       {/* Sender Row */}
-      <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3 dark:border-slate-800/80">
+      <div
+        onClick={!isSingle ? onToggleExpand : undefined}
+        className={`flex items-center justify-between gap-3 px-4 py-3 ${
+          expanded ? 'border-b border-slate-100 dark:border-slate-800/80' : ''
+        } ${!isSingle ? 'cursor-pointer select-none transition hover:bg-slate-50/80 dark:hover:bg-white/[0.03]' : ''}`}
+      >
         <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-100 text-sm font-semibold text-brand-700 dark:bg-brand-600/25 dark:text-blue-300">
+          {!isSingle && (
+            <span className="shrink-0 text-slate-400">
+              {expanded ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronRight className="h-4 w-4" />
+              )}
+            </span>
+          )}
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-100 text-xs font-semibold text-brand-700 dark:bg-brand-600/25 dark:text-blue-300">
             {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
           </div>
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {msg.from_name || msg.from_addr}
+            <div className="flex items-center gap-2">
+              <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {msg.subject || '(无主题)'}
+              </span>
+              {!expanded && msg.attachments.length > 0 && (
+                <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
+              )}
             </div>
             <div className="truncate text-xs text-slate-500 dark:text-slate-400">
-              {msg.from_addr}
+              {msg.from_name || msg.from_addr} &lt;{msg.from_addr}&gt;
             </div>
           </div>
         </div>
         <div className="shrink-0 text-xs text-slate-400">{dateText}</div>
       </div>
 
-      {/* Privacy Anti-Tracking Banner */}
-      {(hasBlockedImages || hasBlockedTrackers) && !msg.sender_trusted && !allowOnce && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 bg-amber-50/90 px-4 py-2 text-xs text-amber-800 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-200">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 shrink-0" />
-            <span>
-              {hasBlockedImages && hasBlockedTrackers
-                ? '已拦截远程图片与潜在追踪像素，零外网静默请求'
-                : hasBlockedTrackers
-                  ? '已拦截 1 个追踪像素（出于隐私保护，加载图片不会放行追踪器）'
-                  : '已拦截远程图片，零外网静默请求'}
-            </span>
-          </div>
-          {hasBlockedImages && (
-            <div className="flex items-center gap-2">
-              <button
-                onClick={onLoadImagesOnce}
-                className="rounded-md bg-white px-2.5 py-1 font-medium text-amber-800 shadow-sm ring-1 ring-amber-300/70 hover:bg-amber-100 dark:bg-amber-900/40 dark:text-amber-100"
-              >
-                加载本次图片
-              </button>
-              <button
-                onClick={onTrustSender}
-                className="rounded-md px-2 py-1 font-medium text-amber-700 hover:underline dark:text-amber-300"
-              >
-                始终信任此发件人
-              </button>
+      {expanded && (
+        <>
+          {/* Privacy Anti-Tracking Banner */}
+          {(hasBlockedImages || hasBlockedTrackers) && !msg.sender_trusted && !allowOnce && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 bg-amber-50/90 px-4 py-2 text-xs text-amber-800 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-200">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>
+                  {hasBlockedImages && hasBlockedTrackers
+                    ? '已拦截远程图片与潜在追踪像素，零外网静默请求'
+                    : hasBlockedTrackers
+                      ? '已拦截 1 个追踪像素（出于隐私保护，加载图片不会放行追踪器）'
+                      : '已拦截远程图片，零外网静默请求'}
+                </span>
+              </div>
+              {hasBlockedImages && (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={onLoadImagesOnce}
+                    className="rounded-md bg-white px-2.5 py-1 font-medium text-amber-800 shadow-sm ring-1 ring-amber-300/70 hover:bg-amber-100 dark:bg-amber-900/40 dark:text-amber-100"
+                  >
+                    加载本次图片
+                  </button>
+                  <button
+                    onClick={onTrustSender}
+                    className="rounded-md px-2 py-1 font-medium text-amber-700 hover:underline dark:text-amber-300"
+                  >
+                    始终信任此发件人
+                  </button>
+                </div>
+              )}
             </div>
           )}
-        </div>
-      )}
 
-      {/* Sandboxed Email Body */}
-      <div className={isDark ? 'bg-[#1a1a1e] px-3' : 'bg-white px-3'}>
-        <iframe
-          title={`mail-${msg.id}`}
-          sandbox="allow-popups allow-popups-to-escape-sandbox"
-          srcDoc={srcDoc}
-          className="h-[360px] w-full border-0"
-        />
-      </div>
+          {/* Sandboxed Email Body */}
+          <div
+            className={`flex flex-col px-3 ${isDark ? 'bg-[#1a1a1e]' : 'bg-white'} ${
+              isSingle ? 'min-h-0 flex-1' : ''
+            }`}
+          >
+            <iframe
+              title={`mail-${msg.id}`}
+              sandbox="allow-popups allow-popups-to-escape-sandbox"
+              srcDoc={srcDoc}
+              className={
+                isSingle
+                  ? 'h-full min-h-[420px] w-full flex-1 border-0'
+                  : 'h-[min(68vh,720px)] min-h-[380px] w-full border-0'
+              }
+            />
+          </div>
 
-      {/* On-demand Attachments Bar */}
-      {nonInlineAttachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 border-t border-slate-100 bg-slate-50/60 px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
-          {nonInlineAttachments.map((att) => (
-            <button
-              key={att.id}
-              onClick={() => onDownloadAttachment(att.id)}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 transition hover:border-brand-400 hover:text-brand-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-            >
-              <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-              <span className="max-w-[180px] truncate font-medium">{att.filename}</span>
-              <span className="text-slate-400">{formatBytes(att.size_bytes)}</span>
-            </button>
-          ))}
-        </div>
+          {/* On-demand Attachments Bar */}
+          {nonInlineAttachments.length > 0 && (
+            <div className="flex flex-wrap gap-2 border-t border-slate-100 bg-slate-50/60 px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+              {nonInlineAttachments.map((att) => (
+                <button
+                  key={att.id}
+                  onClick={() => onDownloadAttachment(att.id)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 transition hover:border-brand-400 hover:text-brand-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                  <span className="max-w-[180px] truncate font-medium">{att.filename}</span>
+                  <span className="text-slate-400">{formatBytes(att.size_bytes)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

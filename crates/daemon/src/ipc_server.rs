@@ -629,7 +629,9 @@ async fn dispatch_rpc(
         }
         methods::MESSAGE_DELETE => {
             let p: MessageDeleteParams = parse_params(params)?;
-            let sync_remote = p.permanent && state.config.lock().unwrap().sync_delete_remote;
+            let sync_remote = p.permanent
+                && p.sync_remote
+                    .unwrap_or_else(|| state.config.lock().unwrap().sync_delete_remote);
             let mut remote_targets: Vec<(AccountSummary, String, String, u32)> = Vec::new();
             {
                 let conn = state.db.lock().unwrap();
@@ -759,7 +761,9 @@ async fn dispatch_rpc(
             state.notify_db_changed(&["drafts"], Some(p.account_id.clone()));
 
             // Optionally mirror saved draft to remote IMAP Drafts folder
-            if state.config.lock().unwrap().sync_drafts_remote {
+            if p.sync_remote
+                .unwrap_or_else(|| state.config.lock().unwrap().sync_drafts_remote)
+            {
                 let maybe_acc = {
                     let conn = state.db.lock().unwrap();
                     db::get_account(&conn, &p.account_id).ok().flatten()

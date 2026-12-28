@@ -3067,6 +3067,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "window-vibrancy 0.6.0",
+ "zip",
 ]
 
 [[package]]

@@ -552,6 +552,9 @@ pub struct MessageDeleteParams {
     pub message_ids: Vec<String>,
     #[serde(default)]
     pub permanent: bool,
+    /// When permanent=true, override global sync_delete_remote for this call if set.
+    #[serde(default)]
+    pub sync_remote: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,6 +598,9 @@ pub struct DraftSaveParams {
     pub references: Option<String>,
     #[serde(default)]
     pub attachments: Vec<DraftAttachmentInput>,
+    /// Override global sync_drafts_remote for this save call if set.
+    #[serde(default)]
+    pub sync_remote: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

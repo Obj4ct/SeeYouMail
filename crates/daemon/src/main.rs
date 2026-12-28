@@ -191,13 +191,66 @@ fn main() {
 fn init_logging(paths: &StoragePaths) {
     let log_dir = paths.logs_dir();
     let _ = std::fs::create_dir_all(&log_dir);
+    let log_file = log_dir.join("seeyoumail-daemon.log");
+    let writer = RollingLogWriter {
+        path: log_file,
+        max_bytes: 2 * 1024 * 1024, // 2 MB per file, keep 2 rotated backups
+        max_backups: 2,
+    };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_ansi(false)
+        .with_writer(move || writer.clone())
         .try_init();
+    tracing::info!(
+        "SeeYouMail daemon v{} started (portable={}, data_dir={})",
+        env!("CARGO_PKG_VERSION"),
+        paths.portable,
+        paths.data_dir.display()
+    );
+}
+
+#[derive(Clone)]
+struct RollingLogWriter {
+    path: std::path::PathBuf,
+    max_bytes: u64,
+    max_backups: usize,
+}
+
+impl RollingLogWriter {
+    fn rotate_if_needed(&self) {
+        let len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if len < self.max_bytes {
+            return;
+        }
+        for i in (1..self.max_backups).rev() {
+            let src = self.path.with_extension(format!("log.{i}"));
+            let dst = self.path.with_extension(format!("log.{}", i + 1));
+            if src.exists() {
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let first = self.path.with_extension("log.1");
+        let _ = std::fs::rename(&self.path, &first);
+    }
+}
+
+impl std::io::Write for RollingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.rotate_if_needed();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        f.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 async fn send_show_to_running_daemon() -> anyhow::Result<()> {
