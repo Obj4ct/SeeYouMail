@@ -1,0 +1,321 @@
+import React, { useEffect, useState } from 'react';
+import { Activity, HardDrive, RefreshCw, X } from 'lucide-react';
+import type { AppConfig, DaemonStatus } from '../types';
+import {
+  daemonCall,
+  formatBytes,
+  getDaemonStatus,
+  pickFolder,
+  revealInExplorer,
+  setCustomDataDir,
+} from '../api';
+
+interface Props {
+  open: boolean;
+  config: AppConfig;
+  dataDir: string;
+  portable: boolean;
+  glassStyle: 'white-flow' | 'aurora' | 'minimal';
+  onGlassStyleChange: (style: 'white-flow' | 'aurora' | 'minimal') => void;
+  glassIntensity: number;
+  onGlassIntensityChange: (val: number) => void;
+  onClose: () => void;
+  onConfigSaved: (cfg: AppConfig) => void;
+  onThemePreview: (theme: AppConfig['theme']) => void;
+  onToast: (text: string) => void;
+}
+
+export const SettingsModal: React.FC<Props> = ({
+  open,
+  config,
+  dataDir,
+  portable,
+  glassStyle,
+  onGlassStyleChange,
+  glassIntensity,
+  onGlassIntensityChange,
+  onClose,
+  onConfigSaved,
+  onThemePreview,
+  onToast,
+}) => {
+  const [draft, setDraft] = useState<AppConfig>(config);
+  const [status, setStatus] = useState<DaemonStatus | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [displayDataDir, setDisplayDataDir] = useState(dataDir);
+  const initialThemeRef = React.useRef<AppConfig['theme']>(config.theme);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(config);
+    setDisplayDataDir(dataDir);
+    initialThemeRef.current = config.theme;
+    getDaemonStatus().then(setStatus);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const handlePickDataDir = async () => {
+    try {
+      const chosen = await pickFolder('选择 SeeYouMail（思邮）新的数据存储目录');
+      if (!chosen) return;
+      await setCustomDataDir(chosen);
+      setDisplayDataDir(chosen);
+      onToast('已更改数据目录，重启思邮后生效');
+    } catch (e) {
+      onToast(`更改目录失败：${String(e)}`);
+    }
+  };
+
+  if (!open) return null;
+
+  const handleSave = async () => {
+    try {
+      const saved = await daemonCall<AppConfig>('config.update', draft);
+      onConfigSaved(saved);
+      onToast('设置已保存并生效');
+      onClose();
+    } catch (e) {
+      onToast(`保存失败：${String(e)}`);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setChecking(true);
+    try {
+      const res = await daemonCall<{ has_update: boolean; latest_version?: string }>(
+        'update.check'
+      );
+      onToast(
+        res.has_update
+          ? `发现新版本：v${res.latest_version}`
+          : '当前已是最新版本'
+      );
+    } catch (e) {
+      onToast(`检查更新失败：${String(e)}`);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleCancel = () => {
+    onThemePreview(initialThemeRef.current);
+    onClose();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
+      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl glass-modal">
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+          <div className="text-sm font-semibold">设置与性能监控</div>
+          <button onClick={handleCancel} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto px-5 py-4 text-xs">
+          {/* Live Daemon Memory Card */}
+          <div className="rounded-xl border border-emerald-200/70 bg-emerald-50/70 p-3.5 dark:border-emerald-900/40 dark:bg-emerald-950/30">
+            <div className="mb-2 flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-300">
+              <Activity className="h-4 w-4" />
+              <span>后台微守护进程实时状态</span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-emerald-900 dark:text-emerald-200">
+              <div>
+                <div className="text-[11px] opacity-70">私有内存</div>
+                <div className="font-mono text-sm font-bold">
+                  {status ? formatBytes(status.private_bytes) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] opacity-70">工作集 (WS)</div>
+                <div className="font-mono text-sm font-bold">
+                  {status ? formatBytes(status.working_set_bytes) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] opacity-70">PID / 模式</div>
+                <div className="font-mono text-sm font-bold">
+                  {status ? `${status.pid}` : '—'} {portable ? '(便携)' : '(标准)'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">界面玻璃风格（点击即刻切换）</div>
+              <div className="text-slate-600 dark:text-slate-300">默认推荐纯净「白色流光玻璃」，也可切换极光或极简</div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  ['white-flow', '玻璃边框 · 纯色内页'],
+                  ['aurora', '极光全玻璃'],
+                  ['minimal', '极简纯色'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  onClick={() => onGlassStyleChange(id)}
+                  className={`rounded-xl border px-2.5 py-2 text-xs font-medium transition ${
+                    glassStyle === id
+                      ? 'border-brand-600 bg-brand-50 text-brand-700 shadow-sm dark:bg-brand-600/25 dark:text-blue-200'
+                      : 'border-slate-300/80 bg-white/75 text-slate-700 hover:bg-white dark:border-white/15 dark:bg-slate-800/70 dark:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="pt-1">
+              <div className="mb-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                <span>玻璃边框与磨砂质感强度</span>
+                <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                  {glassIntensity}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={glassIntensity}
+                onChange={(e) => onGlassIntensityChange(Number(e.target.value))}
+                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-slate-200 accent-brand-600 dark:bg-slate-700"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                <span>轻薄通透</span>
+                <span>均衡磨砂</span>
+                <span>立体高光边框</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">外观主题</div>
+              <div className="text-slate-600 dark:text-slate-300">支持 Windows 11 原生云母 (Mica) 质感</div>
+            </div>
+            <select
+              value={draft.theme}
+              onChange={(e) => {
+                const nextTheme = e.target.value as AppConfig['theme'];
+                setDraft({ ...draft, theme: nextTheme });
+                onThemePreview(nextTheme);
+              }}
+              className="rounded-lg border border-slate-300/80 bg-white/80 px-2.5 py-1.5 text-slate-900 outline-none dark:border-white/15 dark:bg-slate-800/80 dark:text-slate-100"
+            >
+              <option value="system">跟随系统</option>
+              <option value="light">浅色模式</option>
+              <option value="dark">深色模式</option>
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">关闭窗口后释放 UI 内存</div>
+              <div className="text-slate-600 dark:text-slate-300">宽限期满后彻底退出 WebView2，内存归零</div>
+            </div>
+            <select
+              value={draft.close_grace_secs}
+              onChange={(e) => setDraft({ ...draft, close_grace_secs: Number(e.target.value) })}
+              className="rounded-lg border border-slate-300/80 bg-white/80 px-2.5 py-1.5 text-slate-900 outline-none dark:border-white/15 dark:bg-slate-800/80 dark:text-slate-100"
+            >
+              <option value={0}>立即释放 (0 秒)</option>
+              <option value={30}>推荐平衡 (30 秒)</option>
+              <option value={120}>高频使用 (2 分钟)</option>
+              <option value={-1}>仅最小化不销毁（不推荐）</option>
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">发信撤回缓冲时间</div>
+              <div className="text-slate-600 dark:text-slate-300">点击发送后可在此时间内一键撤销</div>
+            </div>
+            <select
+              value={draft.undo_send_secs}
+              onChange={(e) => setDraft({ ...draft, undo_send_secs: Number(e.target.value) })}
+              className="rounded-lg border border-slate-300/80 bg-white/80 px-2.5 py-1.5 text-slate-900 outline-none dark:border-white/15 dark:bg-slate-800/80 dark:text-slate-100"
+            >
+              <option value={0}>关闭撤回 (0 秒)</option>
+              <option value={5}>推荐 (5 秒)</option>
+              <option value={10}>充裕 (10 秒)</option>
+            </select>
+          </div>
+
+          <label className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">收到验证码自动复制</div>
+              <div className="text-slate-600 dark:text-slate-300">默认关闭，防止覆盖当前剪贴板</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.auto_copy_otp}
+              onChange={(e) => setDraft({ ...draft, auto_copy_otp: e.target.checked })}
+              className="h-4 w-4 accent-brand-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">开机静默自启到托盘</div>
+              <div className="text-slate-600 dark:text-slate-300">仅启动 2–5 MB 守护进程，绝不拉起 WebView2</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.autostart}
+              onChange={(e) => setDraft({ ...draft, autostart: e.target.checked })}
+              className="h-4 w-4 accent-brand-600"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 text-slate-600 dark:border-white/10 dark:bg-slate-800/50 dark:text-slate-300">
+            <div className="flex min-w-0 items-center gap-2">
+              <HardDrive className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate" title={displayDataDir}>数据目录：{displayDataDir}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                onClick={() => revealInExplorer(displayDataDir)}
+                className="rounded-md border border-slate-300/80 bg-white/80 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-white dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+              >
+                打开
+              </button>
+              {!portable && (
+                <button
+                  onClick={handlePickDataDir}
+                  className="rounded-md bg-brand-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-brand-700"
+                >
+                  更改…
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-200/80 px-5 py-3 dark:border-slate-800">
+          <button
+            onClick={handleCheckUpdate}
+            disabled={checking}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
+            检查更新
+          </button>
+          <div className="flex gap-2">
+            <button onClick={handleCancel} className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-900/5 dark:text-slate-300 dark:hover:bg-slate-800">
+              取消
+            </button>
+            <button
+              onClick={handleSave}
+              className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-700"
+            >
+              保存设置
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

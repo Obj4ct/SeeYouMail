@@ -1,0 +1,37 @@
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock.bak
+**/*.rs.bk
+
+# Node / pnpm / Frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri / Packaging artifacts
+apps/desktop-ui/src-tauri/gen/
+apps/desktop-ui/src-tauri/binaries/
+packaging/output/
+*.exe
+*.msi
+*.zip
+*.pdb
+
+# Local runtime & test data
+/data/
+*.db
+*.db-wal
+*.db-shm
+secrets.dpapi
+portable.flag
+logs/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

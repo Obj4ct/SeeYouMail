@@ -1,0 +1,19 @@
+{
+  "name": "seeyoumail-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SeeYouMail (思邮) - 极简纯净、高颜值、后台常驻 <= 5MB 的本地优先桌面邮箱客户端",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev:ui": "pnpm --filter @seeyoumail/desktop-ui dev",
+    "dev:tauri": "pnpm --filter @seeyoumail/desktop-ui tauri dev",
+    "build:ui": "pnpm --filter @seeyoumail/desktop-ui build",
+    "build:daemon": "cargo build --release -p seeyoumail-daemon",
+    "build:tauri": "pnpm --filter @seeyoumail/desktop-ui tauri build",
+    "build:all": "pnpm build:daemon && pnpm build:ui && cargo build --release -p seeyoumail-ui",
+    "test:rust": "cargo test --workspace",
+    "typecheck": "pnpm --filter @seeyoumail/desktop-ui typecheck",
+    "package:portable": "powershell -ExecutionPolicy Bypass -File packaging/portable/build-portable.ps1",
+    "package:nsis": "powershell -ExecutionPolicy Bypass -File packaging/nsis/build-nsis.ps1"
+  }
+}

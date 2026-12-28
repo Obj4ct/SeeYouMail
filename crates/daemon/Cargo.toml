@@ -1,0 +1,25 @@
+[package]
+name = "seeyoumail-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seeyoumail-daemon"
+path = "src/main.rs"
+
+[dependencies]
+seeyoumail-proto.workspace = true
+seeyoumail-platform.workspace = true
+seeyoumail-core.workspace = true
+
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+mail-parser.workspace = true

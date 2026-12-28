@@ -1,0 +1,593 @@
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::params;
+use seeyoumail_core::{
+    db, imap, mime, oauth, providers::ProviderRegistry, smtp, CoreError, Result,
+};
+use seeyoumail_platform::{set_clipboard_text, trim_working_set, MailNotification};
+use seeyoumail_proto::{
+    events, AccountSummary, AuthType, NewMailEvent, OtpDetectedEvent, OutboxStatusEvent, RpcPacket,
+    SyncProgressEvent,
+};
+use serde_json::json;
+
+use crate::state::DaemonState;
+
+/// Exponential retry backoff schedule per spec: 10s -> 30s -> 2m -> 5m -> 15m
+const RETRY_BACKOFF_SECS: &[i64] = &[10, 30, 120, 300, 900];
+
+/// Main background coordinator loop running on the daemon's single async thread.
+/// Handles periodic/triggered IMAP sync and reliable outbox queue dispatch.
+pub async fn run_background_loop(state: Arc<DaemonState>) {
+    let mut outbox_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut sync_tick = tokio::time::interval(Duration::from_secs(180)); // 3 min fallback sync
+
+    loop {
+        if state.shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            _ = outbox_tick.tick() => {
+                process_due_outbox(&state).await;
+            }
+            _ = sync_tick.tick() => {
+                sync_all_enabled_accounts(&state).await;
+            }
+            _ = state.trigger_sync.notified() => {
+                sync_all_enabled_accounts(&state).await;
+            }
+        }
+    }
+}
+
+async fn sync_all_enabled_accounts(state: &Arc<DaemonState>) {
+    let accounts: Vec<(AccountSummary, String)> = {
+        let conn = state.db.lock().unwrap();
+        db::list_accounts(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| db::get_account(&conn, &a.id).ok().flatten())
+            .collect()
+    };
+
+    if accounts.is_empty() {
+        return;
+    }
+
+    for (acc, secret_ref) in accounts {
+        let _ = sync_single_account(state, &acc, &secret_ref).await;
+    }
+
+    state.shrink_db();
+    let _ = trim_working_set();
+}
+
+async fn resolve_secret_or_refresh(
+    state: &Arc<DaemonState>,
+    acc: &AccountSummary,
+    secret_ref: &str,
+) -> Result<String> {
+    let raw = state
+        .creds
+        .get_secret(secret_ref)?
+        .ok_or_else(|| CoreError::Auth("未找到账号凭据，请重新登录".into()))?;
+
+    match acc.auth_type {
+        AuthType::Password => Ok(raw),
+        AuthType::Oauth2 => {
+            let mut v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|_| CoreError::Auth("OAuth 凭据格式损坏".into()))?;
+            let expires_at = v["tokens"]["expires_at"].as_i64().unwrap_or(0);
+            let now = db::now_unix();
+            // Silently refresh 5 minutes before expiration
+            if expires_at > now + 300 {
+                if let Some(tok) = v["tokens"]["access_token"].as_str() {
+                    return Ok(tok.to_string());
+                }
+            }
+            let refresh_tok = v["tokens"]["refresh_token"]
+                .as_str()
+                .ok_or_else(|| CoreError::Auth("缺少 OAuth refresh_token，请重新授权".into()))?
+                .to_string();
+            let client_id = v["client_id"].as_str().unwrap_or("").to_string();
+            let client_secret = v["client_secret"].as_str().map(str::to_string);
+            let reg = ProviderRegistry::load_with_override(&state.paths.data_dir);
+            let token_url = reg
+                .by_id(&acc.provider_id)
+                .and_then(|p| p.oauth.as_ref())
+                .map(|o| o.token_url.clone())
+                .ok_or_else(|| CoreError::Auth("缺少 OAuth token_url".into()))?;
+
+            let refreshed = oauth::refresh_access_token(
+                &token_url,
+                &client_id,
+                client_secret.as_deref(),
+                &refresh_tok,
+                acc.proxy_mode,
+                acc.proxy_url.as_deref(),
+            )
+            .await?;
+
+            let access = refreshed.access_token.clone();
+            v["tokens"] = serde_json::to_value(&refreshed)?;
+            let _ = state.creds.set_secret(secret_ref, &v.to_string());
+            Ok(access)
+        }
+    }
+}
+
+async fn sync_single_account(
+    state: &Arc<DaemonState>,
+    acc: &AccountSummary,
+    secret_ref: &str,
+) -> Result<()> {
+    emit_sync_progress(state, &acc.id, None, "connecting", 0, 0, None);
+    let secret = resolve_secret_or_refresh(state, acc, secret_ref).await?;
+    let auth = imap::auth_from_secret(acc.auth_type, &secret);
+
+    let mut session = imap::connect_and_login(
+        &acc.imap_host,
+        acc.imap_port,
+        acc.imap_tls,
+        acc.proxy_mode,
+        acc.proxy_url.as_deref(),
+        &acc.provider_id,
+        &acc.email,
+        &auth,
+    )
+    .await?;
+
+    state.active_idle_count.fetch_add(1, Ordering::Relaxed);
+    let folders = imap::discover_folders(&mut session).await?;
+    let mut inbox_id = None;
+    let mut inbox_remote = "INBOX".to_string();
+
+    {
+        let conn = state.db.lock().unwrap();
+        for f in &folders {
+            let fid = db::ensure_folder(
+                &conn,
+                &acc.id,
+                &f.remote_name,
+                &f.display_name,
+                f.role.as_deref(),
+            )?;
+            if f.role.as_deref() == Some("inbox") {
+                inbox_id = Some(fid);
+                inbox_remote = f.remote_name.clone();
+            }
+        }
+    }
+
+    if let Some(fid) = inbox_id {
+        let last_uid: u32 = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row(
+                "SELECT COALESCE(last_synced_uid, 0) FROM folders WHERE id = ?1",
+                params![fid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u32
+        };
+
+        emit_sync_progress(state, &acc.id, Some(&fid), "headers", 0, 0, None);
+        let fetched = imap::fetch_new_messages(&mut session, &inbox_remote, last_uid, 50).await?;
+        let total = fetched.len();
+        let mut max_uid = last_uid;
+
+        let auto_copy_otp = state.config.lock().unwrap().auto_copy_otp;
+        let now = db::now_unix();
+
+        for (idx, raw_msg) in fetched.into_iter().enumerate() {
+            if raw_msg.uid > max_uid {
+                max_uid = raw_msg.uid;
+            }
+            let parsed = mime::parse_raw_message(&raw_msg.raw_bytes, raw_msg.internal_date_unix);
+            let age_secs = (now - parsed.sent_at).max(0);
+            let otp_code = if age_secs <= state.otp.max_age_secs() {
+                state
+                    .otp
+                    .extract(&parsed.from_addr, &parsed.subject, &parsed.text_plain)
+            } else {
+                None
+            };
+            let raw_blob = state.blobs.put_bytes(&raw_msg.raw_bytes, "eml").ok();
+
+            let msg_id = {
+                let conn = state.db.lock().unwrap();
+                db::insert_parsed_message(
+                    &conn,
+                    &state.blobs,
+                    &acc.id,
+                    &fid,
+                    raw_msg.uid,
+                    raw_msg.is_read,
+                    raw_msg.is_starred,
+                    &parsed,
+                    true,
+                    raw_blob.as_deref(),
+                    otp_code.as_deref(),
+                )?
+            };
+
+            if !raw_msg.is_read && last_uid > 0 {
+                if let Some(code) = &otp_code {
+                    let auto_copied = if auto_copy_otp {
+                        set_clipboard_text(code).is_ok()
+                    } else {
+                        false
+                    };
+                    let _ = state.event_tx.send(RpcPacket::event(
+                        events::OTP_DETECTED,
+                        json!(OtpDetectedEvent {
+                            message_id: msg_id.clone(),
+                            code: code.clone(),
+                            sender_name: if parsed.from_name.is_empty() {
+                                parsed.from_addr.clone()
+                            } else {
+                                parsed.from_name.clone()
+                            },
+                            subject: parsed.subject.clone(),
+                            auto_copied,
+                        }),
+                    ));
+                }
+
+                // Trigger native Windows Toast notification with OTP copy button
+                if let Some(notifier) = state.notifier.lock().unwrap().clone() {
+                    let title = if parsed.from_name.is_empty() {
+                        parsed.from_addr.clone()
+                    } else {
+                        parsed.from_name.clone()
+                    };
+                    let _ = notifier.show(&MailNotification {
+                        message_id: msg_id.clone(),
+                        title,
+                        body: parsed.subject.clone(),
+                        otp_code: otp_code.clone(),
+                    });
+                }
+
+                let _ = state.event_tx.send(RpcPacket::event(
+                    events::NEW_MAIL,
+                    json!(NewMailEvent {
+                        account_id: acc.id.clone(),
+                        folder_id: fid.clone(),
+                        message_id: msg_id,
+                        subject: parsed.subject,
+                        from_name: parsed.from_name,
+                        from_addr: parsed.from_addr,
+                        otp_code,
+                    }),
+                ));
+            }
+
+            emit_sync_progress(state, &acc.id, Some(&fid), "bodies", idx + 1, total, None);
+        }
+
+        if max_uid > last_uid {
+            let conn = state.db.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE folders SET last_synced_uid = ?1 WHERE id = ?2",
+                params![max_uid as i64, fid],
+            );
+        }
+        state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
+    }
+
+    let _ = session.logout().await;
+    state.active_idle_count.fetch_sub(1, Ordering::Relaxed);
+    emit_sync_progress(state, &acc.id, None, "idle", 0, 0, None);
+    Ok(())
+}
+
+/// On-demand body fetch for older header-only messages.
+pub async fn fetch_message_body_on_demand(
+    state: &Arc<DaemonState>,
+    message_id: &str,
+) -> Result<bool> {
+    let (acc_id, folder_remote, uid, is_read, is_starred) = {
+        let conn = state.db.lock().unwrap();
+        conn.query_row(
+            "SELECT m.account_id, f.remote_name, m.remote_uid, m.is_read, m.is_starred
+             FROM messages m JOIN folders f ON m.folder_id = f.id
+             WHERE m.id = ?1",
+            params![message_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            },
+        )?
+    };
+    let _ = (is_read, is_starred);
+
+    let (acc, secret_ref) = {
+        let conn = state.db.lock().unwrap();
+        db::get_account(&conn, &acc_id)?
+            .ok_or_else(|| CoreError::NotFound("账号不存在".into()))?
+    };
+    let secret = resolve_secret_or_refresh(state, &acc, &secret_ref).await?;
+    let auth = imap::auth_from_secret(acc.auth_type, &secret);
+    let mut session = imap::connect_and_login(
+        &acc.imap_host,
+        acc.imap_port,
+        acc.imap_tls,
+        acc.proxy_mode,
+        acc.proxy_url.as_deref(),
+        &acc.provider_id,
+        &acc.email,
+        &auth,
+    )
+    .await?;
+
+    let raw_bytes = imap::fetch_single_raw(&mut session, &folder_remote, uid).await?;
+    let _ = session.logout().await;
+
+    let parsed = mime::parse_raw_message(&raw_bytes, db::now_unix());
+    let raw_blob = state.blobs.put_bytes(&raw_bytes, "eml").ok();
+    let html_source = parsed
+        .html_raw
+        .unwrap_or_else(|| seeyoumail_core::sanitize::plain_text_to_html(&parsed.text_plain));
+    let sanitized = seeyoumail_core::sanitize::sanitize_email_html(&html_source, true);
+    let stored_html = state.blobs.store_html_or_inline(&sanitized.html)?;
+
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO message_bodies (message_id, text_plain, html_sanitized, raw_eml_blob, has_remote_imgs)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                message_id,
+                parsed.text_plain,
+                stored_html,
+                raw_blob,
+                if sanitized.has_remote_imgs { 1 } else { 0 }
+            ],
+        )?;
+        conn.execute(
+            "UPDATE messages SET body_synced = 1 WHERE id = ?1",
+            params![message_id],
+        )?;
+    }
+
+    state.notify_db_changed(&["messages"], Some(acc_id));
+    state.shrink_db();
+    Ok(true)
+}
+
+/// On-demand attachment download to local blob cache (or user-specified save path).
+pub async fn download_attachment_on_demand(
+    state: &Arc<DaemonState>,
+    attachment_id: &str,
+    save_to: Option<&str>,
+) -> Result<String> {
+    let (msg_id, filename, existing_blob) = {
+        let conn = state.db.lock().unwrap();
+        conn.query_row(
+            "SELECT message_id, filename, local_blob_path FROM attachments WHERE id = ?1",
+            params![attachment_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+        )?
+    };
+
+    let blob_path = if let Some(rel) = existing_blob {
+        state.blobs.resolve(&rel)
+    } else {
+        let raw_blob: Option<String> = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row(
+                "SELECT raw_eml_blob FROM message_bodies WHERE message_id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+        };
+        let raw_bytes = if let Some(rel) = raw_blob {
+            state.blobs.read_bytes(&rel)?
+        } else {
+            return Err(CoreError::NotFound("原始邮件尚未缓存，请先打开邮件正文".into()));
+        };
+        let parser = mail_parser::MessageParser::default();
+        let parsed = parser
+            .parse(&raw_bytes)
+            .ok_or_else(|| CoreError::Protocol("MIME 解析失败".into()))?;
+        let mut found_bytes = None;
+        for part in parsed.attachments() {
+            if mail_parser::MimeHeaders::attachment_name(part) == Some(filename.as_str()) {
+                found_bytes = Some(part.contents().to_vec());
+                break;
+            }
+        }
+        let bytes = found_bytes.ok_or_else(|| CoreError::NotFound("附件内容不存在".into()))?;
+        let ext = std::path::Path::new(&filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin");
+        let rel = state.blobs.put_bytes(&bytes, ext)?;
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE attachments SET local_blob_path = ?1 WHERE id = ?2",
+                params![rel, attachment_id],
+            )?;
+        }
+        state.blobs.resolve(&rel)
+    };
+
+    if let Some(dest) = save_to {
+        std::fs::copy(&blob_path, dest)?;
+        Ok(dest.to_string())
+    } else {
+        Ok(blob_path.to_string_lossy().to_string())
+    }
+}
+
+/// Process all due outbox items whose 5-second undo window has elapsed.
+async fn process_due_outbox(state: &Arc<DaemonState>) {
+    let due = {
+        let conn = state.db.lock().unwrap();
+        db::list_outbox_due(&conn, db::now_unix()).unwrap_or_default()
+    };
+
+    for item in due {
+        // Mark as sending
+        {
+            let conn = state.db.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE outbox_queue SET status = 'sending' WHERE id = ?1 AND status IN ('pending_undo','queued','retry_wait')",
+                params![item.id],
+            );
+        }
+        emit_outbox_status(state, &item.id, &item.account_id, "sending", item.retry_count, None);
+
+        let send_res = async {
+            let (acc, secret_ref) = {
+                let conn = state.db.lock().unwrap();
+                db::get_account(&conn, &item.account_id)?
+                    .ok_or_else(|| CoreError::NotFound("发信账号不存在".into()))?
+            };
+            let secret = resolve_secret_or_refresh(state, &acc, &secret_ref).await?;
+            let auth = match acc.auth_type {
+                AuthType::Password => smtp::SmtpAuth::Password(secret.clone()),
+                AuthType::Oauth2 => smtp::SmtpAuth::OAuth2 {
+                    access_token: secret.clone(),
+                },
+            };
+            let rcpts: Vec<String> = serde_json::from_str(&item.recipients_json)?;
+            let raw = state.blobs.read_bytes(&item.raw_rfc5322_blob)?;
+            smtp::send_raw_smtp(&acc, &auth, &rcpts, &raw).await?;
+
+            // Append to remote Sent folder unless provider auto-archives (Gmail/Outlook/QQ)
+            let reg = ProviderRegistry::load_with_override(&state.paths.data_dir);
+            if !reg.server_auto_saves_sent(&acc.provider_id, &acc.smtp_host) {
+                let imap_auth = imap::auth_from_secret(acc.auth_type, &secret);
+                if let Ok(mut session) = imap::connect_and_login(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    acc.imap_tls,
+                    acc.proxy_mode,
+                    acc.proxy_url.as_deref(),
+                    &acc.provider_id,
+                    &acc.email,
+                    &imap_auth,
+                )
+                .await
+                {
+                    let _ = imap::append_sent_message(&mut session, "Sent", &raw).await;
+                    let _ = session.logout().await;
+                }
+            }
+            Ok::<(), CoreError>(())
+        }
+        .await;
+
+        match send_res {
+            Ok(()) => {
+                let conn = state.db.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE outbox_queue SET status = 'sent', last_error = NULL WHERE id = ?1",
+                    params![item.id],
+                );
+                if let Some(did) = &item.draft_id {
+                    let _ = conn.execute("DELETE FROM drafts WHERE id = ?1", params![did]);
+                }
+                drop(conn);
+                emit_outbox_status(state, &item.id, &item.account_id, "sent", item.retry_count, None);
+                state.notify_db_changed(&["outbox_queue", "drafts"], Some(item.account_id));
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                let is_permanent = err_str.contains("PERMANENT(");
+                if is_permanent || item.retry_count as usize >= RETRY_BACKOFF_SECS.len() {
+                    let conn = state.db.lock().unwrap();
+                    let _ = conn.execute(
+                        "UPDATE outbox_queue SET status = 'failed', last_error = ?1 WHERE id = ?2",
+                        params![err_str, item.id],
+                    );
+                    drop(conn);
+                    emit_outbox_status(
+                        state,
+                        &item.id,
+                        &item.account_id,
+                        "failed",
+                        item.retry_count,
+                        Some(err_str),
+                    );
+                } else {
+                    let next_retry = item.retry_count + 1;
+                    let delay = RETRY_BACKOFF_SECS
+                        .get(item.retry_count as usize)
+                        .copied()
+                        .unwrap_or(900);
+                    let send_after = db::now_unix() + delay;
+                    let conn = state.db.lock().unwrap();
+                    let _ = conn.execute(
+                        "UPDATE outbox_queue SET status = 'retry_wait', retry_count = ?1, send_after_at = ?2, last_error = ?3 WHERE id = ?4",
+                        params![next_retry, send_after, err_str, item.id],
+                    );
+                    drop(conn);
+                    emit_outbox_status(
+                        state,
+                        &item.id,
+                        &item.account_id,
+                        "retry_wait",
+                        next_retry,
+                        Some(err_str),
+                    );
+                }
+                state.notify_db_changed(&["outbox_queue"], Some(item.account_id));
+            }
+        }
+    }
+}
+
+fn emit_sync_progress(
+    state: &Arc<DaemonState>,
+    account_id: &str,
+    folder_id: Option<&str>,
+    phase: &str,
+    synced: usize,
+    total: usize,
+    message: Option<String>,
+) {
+    let _ = state.event_tx.send(RpcPacket::event(
+        events::SYNC_PROGRESS,
+        json!(SyncProgressEvent {
+            account_id: account_id.to_string(),
+            folder_id: folder_id.map(str::to_string),
+            phase: phase.to_string(),
+            synced,
+            total,
+            message,
+        }),
+    ));
+}
+
+fn emit_outbox_status(
+    state: &Arc<DaemonState>,
+    outbox_id: &str,
+    account_id: &str,
+    status: &str,
+    retry_count: i32,
+    last_error: Option<String>,
+) {
+    let _ = state.event_tx.send(RpcPacket::event(
+        events::OUTBOX_STATUS,
+        json!(OutboxStatusEvent {
+            outbox_id: outbox_id.to_string(),
+            account_id: account_id.to_string(),
+            status: status.to_string(),
+            retry_count,
+            last_error,
+        }),
+    ));
+}

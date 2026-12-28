@@ -1,0 +1,450 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod ipc_client;
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use seeyoumail_core::{
+    blobs::BlobStore,
+    db::{
+        self, DraftRow, FolderRow, MessageDetail, MessageListItem, OutboxRow, SidebarCounts,
+    },
+    load_config,
+    providers::{ProviderPreset, ProviderRegistry},
+};
+use seeyoumail_platform::{open_path_default, open_url_in_browser, set_clipboard_text, StoragePaths};
+use seeyoumail_proto::{
+    methods, AccountSummary, AppConfig, UiClosingParams, UiHelloParams, UiHeartbeatParams,
+    UiLifecycleState,
+};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+use crate::ipc_client::IpcClient;
+
+struct AppState {
+    paths: StoragePaths,
+    blobs: BlobStore,
+    reader_db: Mutex<Option<Connection>>,
+    ipc: Arc<IpcClient>,
+    grace_secs: AtomicI64,
+    hide_generation: AtomicU64,
+    startup_args: StartupArgs,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct StartupArgs {
+    open_message_id: Option<String>,
+    compose: bool,
+}
+
+impl AppState {
+    fn open_reader_if_needed(&self) -> Result<(), String> {
+        let mut guard = self.reader_db.lock().unwrap();
+        if guard.is_none() && self.paths.db_path().exists() {
+            let conn = db::open_ui_reader(&self.paths.db_path()).map_err(|e| e.to_string())?;
+            *guard = Some(conn);
+        }
+        Ok(())
+    }
+
+    fn with_reader<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> seeyoumail_core::Result<T>,
+    {
+        self.open_reader_if_needed()?;
+        let guard = self.reader_db.lock().unwrap();
+        let conn = guard.as_ref().ok_or_else(|| "数据库尚未就绪".to_string())?;
+        f(conn).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct BootstrapInfo {
+    data_dir: String,
+    portable: bool,
+    config: AppConfig,
+    providers: Vec<ProviderPreset>,
+    startup_args: StartupArgs,
+}
+
+#[tauri::command]
+fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> BootstrapInfo {
+    let config = load_config(&state.paths.config_path());
+    state.grace_secs.store(config.close_grace_secs, Ordering::Relaxed);
+    let providers = ProviderRegistry::load_with_override(&state.paths.data_dir).providers;
+    BootstrapInfo {
+        data_dir: state.paths.data_dir.to_string_lossy().to_string(),
+        portable: state.paths.portable,
+        config,
+        providers,
+        startup_args: state.startup_args.clone(),
+    }
+}
+
+#[tauri::command]
+fn db_list_accounts(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountSummary>, String> {
+    state.with_reader(db::list_accounts)
+}
+
+#[tauri::command]
+fn db_list_folders(
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+) -> Result<Vec<FolderRow>, String> {
+    state.with_reader(|c| db::list_folders(c, account_id.as_deref()))
+}
+
+#[tauri::command]
+fn db_sidebar_counts(state: State<'_, Arc<AppState>>) -> Result<SidebarCounts, String> {
+    state.with_reader(db::get_sidebar_counts)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn db_query_messages(
+    state: State<'_, Arc<AppState>>,
+    scope: String,
+    folder_id: Option<String>,
+    account_id: Option<String>,
+    filter: String,
+    threaded: bool,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<MessageListItem>, String> {
+    state.with_reader(|c| {
+        db::query_messages(
+            c,
+            &scope,
+            folder_id.as_deref(),
+            account_id.as_deref(),
+            &filter,
+            threaded,
+            limit.unwrap_or(200),
+            offset.unwrap_or(0),
+        )
+    })
+}
+
+#[tauri::command]
+fn db_search_messages(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<MessageListItem>, String> {
+    state.with_reader(|c| db::search_messages(c, &query, limit.unwrap_or(100)))
+}
+
+#[tauri::command]
+fn db_get_message_detail(
+    state: State<'_, Arc<AppState>>,
+    message_id: String,
+) -> Result<Option<MessageDetail>, String> {
+    state.with_reader(|c| db::get_message_detail(c, &state.blobs, &message_id))
+}
+
+#[tauri::command]
+fn db_get_thread_messages(
+    state: State<'_, Arc<AppState>>,
+    thread_key: String,
+) -> Result<Vec<MessageDetail>, String> {
+    state.with_reader(|c| db::get_thread_messages(c, &state.blobs, &thread_key))
+}
+
+#[tauri::command]
+fn db_list_drafts(state: State<'_, Arc<AppState>>) -> Result<Vec<DraftRow>, String> {
+    state.with_reader(db::list_drafts)
+}
+
+#[tauri::command]
+fn db_list_outbox(state: State<'_, Arc<AppState>>) -> Result<Vec<OutboxRow>, String> {
+    state.with_reader(db::list_outbox_all)
+}
+
+#[tauri::command]
+async fn daemon_call(
+    state: State<'_, Arc<AppState>>,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let val = state
+        .ipc
+        .call(&method, params.unwrap_or(Value::Null))
+        .await?;
+    if method == methods::CONFIG_UPDATE {
+        if let Some(secs) = val.get("close_grace_secs").and_then(|v| v.as_i64()) {
+            state.grace_secs.store(secs, Ordering::Relaxed);
+        }
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    set_clipboard_text(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+        return Err("仅允许打开 HTTP/HTTPS/Mailto 链接".to_string());
+    }
+    open_url_in_browser(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_local_file(path: String) -> Result<(), String> {
+    open_path_default(std::path::Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let desc = title
+            .unwrap_or_else(|| "请选择文件夹".to_string())
+            .replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = '{desc}'; \
+             $d.ShowNewFolderButton = $true; \
+             $res = $d.ShowDialog(); \
+             if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
+        );
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("打开文件夹选择器失败: {e}"))?;
+        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if selected.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(selected))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn set_custom_data_dir(new_dir: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(new_dir.trim());
+    if !p.is_absolute() {
+        return Err("请选择有效的绝对路径文件夹".to_string());
+    }
+    seeyoumail_platform::save_data_dir_override(&p).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let p = std::path::Path::new(&path);
+        if p.is_file() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.display()))
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("explorer").arg(p).spawn();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_delayed_exit(state: State<'_, Arc<AppState>>) {
+    state.hide_generation.fetch_add(1, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn show_main_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.hide_generation.fetch_add(1, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    let _ = state
+        .ipc
+        .call(
+            methods::UI_HEARTBEAT,
+            serde_json::to_value(UiHeartbeatParams {
+                state: UiLifecycleState::ActiveVisible,
+                active_message_id: None,
+            })
+            .unwrap_or(Value::Null),
+        )
+        .await;
+    Ok(())
+}
+
+fn parse_startup_args() -> StartupArgs {
+    let args: Vec<String> = std::env::args().collect();
+    let mut open_message_id = None;
+    let mut compose = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--open-message" if i + 1 < args.len() => {
+                open_message_id = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--compose" => compose = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    StartupArgs {
+        open_message_id,
+        compose,
+    }
+}
+
+fn main() {
+    let paths = StoragePaths::resolve().expect("failed to resolve storage paths");
+    let blobs = BlobStore::new(paths.blobs_dir()).expect("failed to open blob store");
+    let initial_cfg = load_config(&paths.config_path());
+    let startup_args = parse_startup_args();
+
+    let state = Arc::new(AppState {
+        paths: paths.clone(),
+        blobs,
+        reader_db: Mutex::new(None),
+        ipc: IpcClient::new(),
+        grace_secs: AtomicI64::new(initial_cfg.close_grace_secs),
+        hide_generation: AtomicU64::new(0),
+        startup_args,
+    });
+
+    let setup_state = Arc::clone(&state);
+
+    tauri::Builder::default()
+        .manage(Arc::clone(&state))
+        .setup(move |app| {
+            // Apply native Windows 11 Mica translucency (gracefully falls back on Windows 10)
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window_vibrancy::apply_mica(&window, None);
+                }
+            }
+
+            let app_handle = app.handle().clone();
+            let s = Arc::clone(&setup_state);
+            let s_win = Arc::clone(&setup_state);
+            let on_window_cmd = Arc::new(move || {
+                s_win.hide_generation.fetch_add(1, Ordering::SeqCst);
+            });
+            tauri::async_runtime::spawn(async move {
+                if s.ipc.connect_or_spawn(&s.paths, app_handle, on_window_cmd).await.is_ok() {
+                    let _ = s
+                        .ipc
+                        .call(
+                            methods::UI_HELLO,
+                            serde_json::to_value(UiHelloParams {
+                                pid: std::process::id(),
+                                version: env!("CARGO_PKG_VERSION").to_string(),
+                            })
+                            .unwrap_or(Value::Null),
+                        )
+                        .await;
+                    let _ = s.open_reader_if_needed();
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            // Delayed auto-exit state machine: ActiveVisible -> HiddenGrace -> Flushing -> exit(0)
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let grace = state.grace_secs.load(Ordering::Relaxed);
+                api.prevent_close();
+                let _ = window.hide();
+                let _ = window.emit("ui-before-unload-flush", json!({ "reason": "window_close" }));
+
+                // -1 means minimize-to-tray only (no auto exit)
+                if grace < 0 {
+                    return;
+                }
+
+                let gen = state.hide_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let state_bg = Arc::clone(&state);
+                let app_handle = window.app_handle().clone();
+
+                tauri::async_runtime::spawn(async move {
+                    let _ = state_bg
+                        .ipc
+                        .call(
+                            methods::UI_HEARTBEAT,
+                            serde_json::to_value(UiHeartbeatParams {
+                                state: UiLifecycleState::HiddenGrace,
+                                active_message_id: None,
+                            })
+                            .unwrap_or(Value::Null),
+                        )
+                        .await;
+
+                    if grace > 0 {
+                        tokio::time::sleep(Duration::from_secs(grace as u64)).await;
+                    }
+
+                    // If user re-opened the window during the grace period, abort exit!
+                    if state_bg.hide_generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+
+                    let _ = app_handle.emit("ui-before-unload-flush", json!({ "reason": "exiting" }));
+                    let _ = state_bg
+                        .ipc
+                        .call(
+                            methods::UI_CLOSING,
+                            serde_json::to_value(UiClosingParams {
+                                reason: "grace_timeout".to_string(),
+                            })
+                            .unwrap_or(Value::Null),
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+
+                    // Final cancellation check
+                    if state_bg.hide_generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    std::process::exit(0);
+                });
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_info,
+            db_list_accounts,
+            db_list_folders,
+            db_sidebar_counts,
+            db_query_messages,
+            db_search_messages,
+            db_get_message_detail,
+            db_get_thread_messages,
+            db_list_drafts,
+            db_list_outbox,
+            daemon_call,
+            copy_text,
+            open_external_url,
+            open_local_file,
+            pick_folder,
+            set_custom_data_dir,
+            reveal_in_explorer,
+            cancel_delayed_exit,
+            show_main_window,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running SeeYouMail UI");
+}

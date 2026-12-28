@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "max_age_secs": 900,
+  "max_scan_chars": 1500,
+  "window_chars": 48,
+  "min_code_len": 4,
+  "max_code_len": 8,
+  "exclude_year_min": 2020,
+  "exclude_year_max": 2035,
+  "keywords_zh": [
+    "验证码",
+    "校验码",
+    "动态码",
+    "安全码",
+    "登录码",
+    "确认码",
+    "动态密码",
+    "一次性密码",
+    "认证码",
+    "邮箱验证",
+    "身份验证",
+    "激活码"
+  ],
+  "keywords_en": [
+    "verification code",
+    "verify code",
+    "security code",
+    "login code",
+    "sign-in code",
+    "signin code",
+    "confirmation code",
+    "authentication code",
+    "auth code",
+    "one-time password",
+    "one-time code",
+    "one time password",
+    "one time code",
+    "passcode",
+    "otp",
+    "2fa code",
+    "pin code"
+  ],
+  "sender_rules": [
+    {
+      "name": "GitHub",
+      "sender_contains": "github.com",
+      "regex": "(?:verification code|device verification|sudo).*?\\b([0-9]{6,8})\\b"
+    },
+    {
+      "name": "Steam",
+      "sender_contains": "steampowered.com",
+      "regex": "\\b([A-Z0-9]{5})\\b"
+    }
+  ]
+}

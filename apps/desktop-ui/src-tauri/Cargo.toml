@@ -1,0 +1,25 @@
+[package]
+name = "seeyoumail-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seeyoumail-ui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+seeyoumail-proto.workspace = true
+seeyoumail-platform.workspace = true
+seeyoumail-core.workspace = true
+
+tauri = { version = "2", features = ["devtools", "custom-protocol"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+anyhow.workspace = true
+window-vibrancy = "0.6"
