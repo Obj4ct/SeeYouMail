@@ -26,6 +26,8 @@ interface Props {
   onGlassIntensityChange: (val: number) => void;
   floatingRail: boolean;
   onFloatingRailChange: (floating: boolean) => void;
+  autoMarkReadSecs: number;
+  onAutoMarkReadSecsChange: (secs: number) => void;
   onClose: () => void;
   onConfigSaved: (cfg: AppConfig) => void;
   onThemePreview: (theme: AppConfig['theme']) => void;
@@ -46,6 +48,8 @@ export const SettingsModal: React.FC<Props> = ({
   onGlassIntensityChange,
   floatingRail,
   onFloatingRailChange,
+  autoMarkReadSecs,
+  onAutoMarkReadSecsChange,
   onClose,
   onConfigSaved,
   onThemePreview,
@@ -130,7 +134,7 @@ export const SettingsModal: React.FC<Props> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl glass-modal">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div className="text-sm font-semibold">设置与性能监控</div>
+          <div className="text-sm font-semibold">全局设置与性能监控</div>
           <button onClick={handleCancel} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
             <X className="h-4 w-4" />
           </button>
@@ -266,6 +270,101 @@ export const SettingsModal: React.FC<Props> = ({
               <option value={5}>推荐 (5 秒)</option>
               <option value={10}>充裕 (10 秒)</option>
             </select>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">打开邮件后自动标为已读</div>
+              <div className="text-slate-600 dark:text-slate-300">选中未读邮件停留指定时长后自动标记为已读</div>
+            </div>
+            <select
+              value={autoMarkReadSecs}
+              onChange={(e) => onAutoMarkReadSecsChange(Number(e.target.value))}
+              className="rounded-lg border border-slate-300/80 bg-white/80 px-2.5 py-1.5 text-slate-900 outline-none dark:border-white/15 dark:bg-slate-800/80 dark:text-slate-100"
+            >
+              <option value={0}>立即标为已读 (0 秒)</option>
+              <option value={1}>1 秒后</option>
+              <option value={2}>2 秒后</option>
+              <option value={3}>3 秒后</option>
+              <option value={5}>5 秒后</option>
+              <option value={-1}>从不（仅手动标记）</option>
+            </select>
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-slate-200/80 bg-white/50 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                新邮件接收模式（保存后立即生效）
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                不同模式在通知速度、代理稳定性与耗电之间各有取舍，请按需选择：
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2">
+              {(
+                [
+                  {
+                    value: 'poll_30',
+                    title: '快速响应（每 30 秒轮询）',
+                    badge: '默认推荐',
+                    pros: '延迟 ≤ 30 秒，改动稳定，不惧代理断线和国内邮箱限制，本机 CPU/内存几乎无感',
+                    cons: '略微增加 TLS 握手与代理流量，极少数严格邮箱可能偶发限流',
+                  },
+                  {
+                    value: 'idle_push',
+                    title: '实时推送（IMAP IDLE + 3 分钟兜底）',
+                    badge: '秒弹验证码',
+                    pros: '新邮件 / 验证码 1～2 秒秒弹，平时不反复登录，Gmail / Outlook 体验最佳',
+                    cons: '依赖代理长连接稳定性（休眠/切网可能断线，已内置自动重连）；仅推送收件箱，其他文件夹仍每 3 分钟兜底；部分国内邮箱可能限制长连接数',
+                  },
+                  {
+                    value: 'poll_180',
+                    title: '省电均衡（每 3 分钟轮询）',
+                    badge: '最省电',
+                    pros: '最省电、最省流量，风控风险最低，适合笔记本电池模式或低频查看',
+                    cons: '新邮件和验证码最长可能需要等待约 3 分钟',
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = (draft.sync_mode ?? 'poll_30') === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, sync_mode: opt.value })}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      active
+                        ? 'border-brand-500 bg-blue-50/80 ring-1 ring-brand-500/30 dark:border-blue-400 dark:bg-blue-950/50'
+                        : 'border-slate-200/80 bg-white/70 hover:bg-slate-50 dark:border-white/10 dark:bg-slate-900/50 dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`h-3 w-3 shrink-0 rounded-full border-2 ${
+                          active
+                            ? 'border-brand-600 bg-brand-600 shadow-[inset_0_0_0_2px_white]'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      />
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {opt.title}
+                      </span>
+                      <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 space-y-0.5 pl-5 text-[11px] leading-relaxed">
+                      <div className="text-emerald-700 dark:text-emerald-300">
+                        优点：{opt.pros}
+                      </div>
+                      <div className="text-amber-700 dark:text-amber-300">
+                        缺点：{opt.cons}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <label className="flex items-center justify-between">

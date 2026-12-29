@@ -514,3 +514,28 @@ pub fn auth_from_secret(auth_type: AuthType, secret: &str) -> ImapAuth {
         },
     }
 }
+
+/// Hold an IMAP IDLE session on INBOX until new data arrives or `timeout` elapses.
+/// Returns `Ok(true)` when the server signaled new mailbox activity, or `Ok(false)` on timeout/interrupt.
+pub async fn wait_inbox_idle(
+    mut session: TlsImapSession,
+    timeout: std::time::Duration,
+) -> Result<bool> {
+    session
+        .select("INBOX")
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP SELECT INBOX 失败: {e}")))?;
+    let mut idle = session.idle();
+    idle.init()
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP IDLE init 失败: {e}")))?;
+    let (wait_fut, _interrupt) = idle.wait_with_timeout(timeout);
+    let resp = wait_fut
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP IDLE wait 失败: {e}")))?;
+    let has_new = matches!(resp, async_imap::extensions::idle::IdleResponse::NewData(_));
+    if let Ok(mut s) = idle.done().await {
+        let _ = s.logout().await;
+    }
+    Ok(has_new)
+}

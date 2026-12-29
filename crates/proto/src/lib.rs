@@ -285,6 +285,10 @@ impl AuthType {
     }
 }
 
+fn default_sync_mode() -> String {
+    "poll_30".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -304,6 +308,8 @@ pub struct AppConfig {
     pub update_repo: String,             // e.g. "Obj4ct/SeeYouMail"
     pub sync_delete_remote: bool,        // sync permanent deletes to IMAP server (\Deleted + EXPUNGE)
     pub sync_drafts_remote: bool,        // append saved drafts to remote IMAP Drafts folder
+    #[serde(default = "default_sync_mode")]
+    pub sync_mode: String,               // "poll_180" | "poll_30" | "idle_push"
 }
 
 impl Default for AppConfig {
@@ -325,6 +331,7 @@ impl Default for AppConfig {
             update_repo: "Obj4ct/SeeYouMail".to_string(),
             sync_delete_remote: false,
             sync_drafts_remote: false,
+            sync_mode: default_sync_mode(),
         }
     }
 }

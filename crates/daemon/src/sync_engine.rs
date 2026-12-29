@@ -19,24 +19,141 @@ use crate::state::DaemonState;
 const RETRY_BACKOFF_SECS: &[i64] = &[10, 30, 120, 300, 900];
 
 /// Main background coordinator loop running on the daemon's single async thread.
-/// Handles periodic/triggered IMAP sync and reliable outbox queue dispatch.
+/// Dynamically respects `config.sync_mode`:
+/// - `poll_180`: 3-minute polling (lowest power & traffic)
+/// - `poll_30`:  30-second polling (fast & rock-solid, default)
+/// - `idle_push`: IMAP IDLE push for INBOX (~1-2s latency) + 3-minute fallback polling
 pub async fn run_background_loop(state: Arc<DaemonState>) {
     let mut outbox_tick = tokio::time::interval(Duration::from_secs(2));
-    let mut sync_tick = tokio::time::interval(Duration::from_secs(180)); // 3 min fallback sync
+    let mut check_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut last_sync_at = std::time::Instant::now();
+    let mut idle_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut idle_active = false;
+    let mut idle_account_sig = String::new();
 
     loop {
         if state.shutdown_flag.load(Ordering::SeqCst) {
+            for t in idle_tasks.drain(..) {
+                t.abort();
+            }
             break;
         }
         tokio::select! {
             _ = outbox_tick.tick() => {
                 process_due_outbox(&state).await;
             }
-            _ = sync_tick.tick() => {
-                sync_all_enabled_accounts(&state).await;
+            _ = check_tick.tick() => {
+                let mode = state.config.lock().unwrap().sync_mode.clone();
+                let want_idle = mode == "idle_push";
+                let poll_secs = match mode.as_str() {
+                    "poll_30" => 30,
+                    _ => 180,
+                };
+
+                // Manage IMAP IDLE watcher tasks dynamically when mode or enabled accounts change
+                let enabled_ids: Vec<String> = if want_idle {
+                    let conn = state.db.lock().unwrap();
+                    db::list_accounts(&conn)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| a.enabled)
+                        .map(|a| a.id)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let sig = enabled_ids.join(",");
+
+                if want_idle != idle_active || (want_idle && sig != idle_account_sig) {
+                    for t in idle_tasks.drain(..) {
+                        t.abort();
+                    }
+                    idle_active = want_idle;
+                    idle_account_sig = sig;
+                    if want_idle {
+                        for acc_id in enabled_ids {
+                            let bg = Arc::clone(&state);
+                            idle_tasks.push(tokio::spawn(run_idle_watcher(bg, acc_id)));
+                        }
+                    }
+                }
+
+                if last_sync_at.elapsed() >= Duration::from_secs(poll_secs) {
+                    last_sync_at = std::time::Instant::now();
+                    sync_all_enabled_accounts(&state).await;
+                }
             }
             _ = state.trigger_sync.notified() => {
+                last_sync_at = std::time::Instant::now();
                 sync_all_enabled_accounts(&state).await;
+            }
+        }
+    }
+}
+
+/// Maintain an IMAP IDLE connection on INBOX for near-instant (~1-2s) new mail notifications.
+/// Automatically refreshes every 10 minutes and reconnects with backoff on proxy/network drops.
+async fn run_idle_watcher(state: Arc<DaemonState>, account_id: String) {
+    let mut backoff_secs = 10u64;
+    loop {
+        if state.shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        let mode = state.config.lock().unwrap().sync_mode.clone();
+        if mode != "idle_push" {
+            break;
+        }
+
+        let maybe_acc = {
+            let conn = state.db.lock().unwrap();
+            db::get_account(&conn, &account_id).ok().flatten()
+        };
+        let Some((acc, secret_ref)) = maybe_acc else {
+            break;
+        };
+        if !acc.enabled {
+            break;
+        }
+        let Ok(Some(secret)) = state.creds.get_secret(&secret_ref) else {
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(60);
+            continue;
+        };
+
+        let auth = imap::auth_from_secret(acc.auth_type, &secret);
+        let connect_res = imap::connect_and_login(
+            &acc.imap_host,
+            acc.imap_port,
+            acc.imap_tls,
+            acc.proxy_mode,
+            acc.proxy_url.as_deref(),
+            &acc.provider_id,
+            &acc.email,
+            &auth,
+        )
+        .await;
+
+        let Ok(session) = connect_res else {
+            tracing::debug!("IMAP IDLE connect failed for {}; retrying in {}s", acc.email, backoff_secs);
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(60);
+            continue;
+        };
+
+        backoff_secs = 10;
+        // Refresh IDLE every 10 minutes so proxies/NAT routers don't silently drop it
+        match imap::wait_inbox_idle(session, Duration::from_secs(600)).await {
+            Ok(true) => {
+                tracing::info!("IMAP IDLE received NewData for {}; triggering instant sync", acc.email);
+                state.trigger_sync.notify_waiters();
+            }
+            Ok(false) => {
+                // Normal timeout/interrupt; loop to refresh the IDLE connection
+            }
+            Err(e) => {
+                tracing::debug!("IMAP IDLE error for {}: {e}; reconnecting", acc.email);
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
             }
         }
     }

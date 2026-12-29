@@ -19,6 +19,7 @@ export interface AppConfig {
   update_repo: string;
   sync_delete_remote: boolean;
   sync_drafts_remote: boolean;
+  sync_mode: 'poll_180' | 'poll_30' | 'idle_push';
 }
 
 export interface ProviderPreset {

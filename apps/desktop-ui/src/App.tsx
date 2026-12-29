@@ -4,12 +4,16 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  CheckSquare,
   Clock,
+  Download,
   FileEdit,
   Inbox,
   Info,
   Layers,
   List,
+  Mail,
+  MailOpen,
   Minus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -18,6 +22,7 @@ import {
   PenSquare,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Settings,
@@ -60,6 +65,7 @@ import { MessageView } from './components/MessageView';
 import { ComposeModal } from './components/ComposeModal';
 import { AccountModal } from './components/AccountModal';
 import { SettingsModal } from './components/SettingsModal';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './components/ContextMenu';
 
 type NavScope = 'unified_inbox' | 'set_aside' | 'starred' | 'sent' | 'drafts' | 'trash' | 'folder';
 
@@ -93,6 +99,12 @@ export default function App() {
   });
   const [groupByCorrespondent, setGroupByCorrespondent] = useState<boolean>(() => {
     return localStorage.getItem('seeyoumail.groupByCorrespondent') === 'true';
+  });
+  const [autoMarkReadSecs, setAutoMarkReadSecs] = useState<number>(() => {
+    const raw = localStorage.getItem('seeyoumail.autoMarkReadSecs');
+    if (raw === null) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
   });
   const [railHovered, setRailHovered] = useState(false);
   const [dataDir, setDataDir] = useState('');
@@ -128,8 +140,10 @@ export default function App() {
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [trashSelectMode, setTrashSelectMode] = useState(false);
   const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(new Set());
+  const lastAutoReadIdRef = useRef<string | null>(null);
   const [trashDeleteDialog, setTrashDeleteDialog] = useState<{
     ids: string[];
     label: string;
@@ -185,12 +199,21 @@ export default function App() {
     localStorage.setItem('seeyoumail.groupByCorrespondent', String(groupByCorrespondent));
   }, [groupByCorrespondent]);
 
-  const effectiveGrouping = groupByCorrespondent && !(scope === 'trash' && trashSelectMode);
+  useEffect(() => {
+    localStorage.setItem('seeyoumail.autoMarkReadSecs', String(autoMarkReadSecs));
+  }, [autoMarkReadSecs]);
 
-  const { displayedMessages, correspondentGroupIds } = useMemo(() => {
+  const effectiveGrouping = groupByCorrespondent && !trashSelectMode;
+
+  const { displayedMessages, correspondentGroupIds, correspondentUnreadCounts } = useMemo(() => {
     const groupMap = new Map<string, string[]>();
+    const unreadMap = new Map<string, number>();
     if (!effectiveGrouping) {
-      return { displayedMessages: messages, correspondentGroupIds: groupMap };
+      return {
+        displayedMessages: messages,
+        correspondentGroupIds: groupMap,
+        correspondentUnreadCounts: unreadMap,
+      };
     }
     const items: MessageListItem[] = [];
     const keyToIndex = new Map<string, number>();
@@ -202,18 +225,26 @@ export default function App() {
         keyToIndex.set(groupKey, items.length);
         items.push({ ...msg });
         groupMap.set(msg.id, [msg.id]);
+        unreadMap.set(msg.id, msg.is_read ? 0 : 1);
       } else {
         const rep = items[existingIdx];
         const ids = groupMap.get(rep.id)!;
         ids.push(msg.id);
         rep.thread_count = (rep.thread_count || 1) + (msg.thread_count || 1);
-        if (!msg.is_read) rep.is_read = false;
+        if (!msg.is_read) {
+          rep.is_read = false;
+          unreadMap.set(rep.id, (unreadMap.get(rep.id) ?? 0) + 1);
+        }
         if (msg.has_attachments) rep.has_attachments = true;
         if (msg.is_starred) rep.is_starred = true;
         if (msg.is_set_aside) rep.is_set_aside = true;
       }
     }
-    return { displayedMessages: items, correspondentGroupIds: groupMap };
+    return {
+      displayedMessages: items,
+      correspondentGroupIds: groupMap,
+      correspondentUnreadCounts: unreadMap,
+    };
   }, [messages, effectiveGrouping]);
 
   // Theme application
@@ -298,16 +329,32 @@ export default function App() {
     refreshMetaAndList();
   }, [refreshMetaAndList]);
 
-  // Load selected message or thread conversation
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const correspondentGroupIdsRef = useRef(correspondentGroupIds);
+  correspondentGroupIdsRef.current = correspondentGroupIds;
+
+  const selectedLoadKey = useMemo(() => {
+    if (!selectedId) return '';
+    if (effectiveGrouping) {
+      const ids = correspondentGroupIds.get(selectedId);
+      if (ids && ids.length > 1) {
+        return `g:${ids.slice(0, 20).join('|')}`;
+      }
+    }
+    return `s:${threaded ? 't' : 'f'}:${selectedId}`;
+  }, [selectedId, effectiveGrouping, correspondentGroupIds, threaded]);
+
+  // Load selected message or thread conversation (only when the selected ID/group actually changes)
   useEffect(() => {
-    if (!selectedId) {
+    if (!selectedId || !selectedLoadKey) {
       setThreadDetails([]);
       return;
     }
     let cancelled = false;
     (async () => {
-      const groupIds = effectiveGrouping ? correspondentGroupIds.get(selectedId) : undefined;
-      const item = messages.find((m) => m.id === selectedId);
+      const groupIds = effectiveGrouping ? correspondentGroupIdsRef.current.get(selectedId) : undefined;
+      const item = messagesRef.current.find((m) => m.id === selectedId);
       if (groupIds && groupIds.length > 1) {
         const slice = groupIds.slice(0, 20);
         const results = await Promise.all(slice.map((id) => getMessageDetail(id)));
@@ -320,25 +367,67 @@ export default function App() {
         const detail = await getMessageDetail(selectedId);
         if (!cancelled) setThreadDetails(detail ? [detail] : []);
       }
-      if (item && !item.is_read) {
-        daemonCall('message.mark_read', { message_ids: [item.id], value: true }).catch(() => {});
-      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [selectedId, messages, threaded, effectiveGrouping, correspondentGroupIds]);
+  }, [selectedLoadKey, selectedId, threaded, effectiveGrouping]);
+
+  // Reset manual-unread guard whenever the user selects a different email
+  useEffect(() => {
+    if (lastAutoReadIdRef.current && lastAutoReadIdRef.current !== selectedId) {
+      lastAutoReadIdRef.current = null;
+    }
+  }, [selectedId]);
+
+  // Auto mark the currently selected unread email as read after configured delay
+  useEffect(() => {
+    if (!selectedId || autoMarkReadSecs < 0) return;
+    if (lastAutoReadIdRef.current === selectedId) return;
+    const item = messagesRef.current.find((m) => m.id === selectedId);
+    if (!item || item.is_read) return;
+
+    const timer = window.setTimeout(async () => {
+      if (lastAutoReadIdRef.current === selectedId) return;
+      lastAutoReadIdRef.current = selectedId;
+      setMessages((prev) =>
+        prev.map((m) => (m.id === selectedId ? { ...m, is_read: true } : m))
+      );
+      setThreadDetails((prev) =>
+        prev.map((m) => (m.id === selectedId ? { ...m, is_read: true } : m))
+      );
+      try {
+        await daemonCall('message.mark_read', {
+          message_ids: [selectedId],
+          value: true,
+        });
+        refreshRef.current();
+      } catch {
+        // ignore transient errors
+      }
+    }, autoMarkReadSecs * 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [selectedId, autoMarkReadSecs]);
 
   // Subscribe to daemon real-time events (single subscription with live refreshRef)
   useEffect(() => {
     let active = true;
     let unlistenDaemon: (() => void) | undefined;
     let unlistenFlush: (() => void) | undefined;
+    let dbRefreshTimer: number | null = null;
+    const scheduleRefresh = () => {
+      if (dbRefreshTimer !== null) return;
+      dbRefreshTimer = window.setTimeout(() => {
+        dbRefreshTimer = null;
+        if (active) refreshRef.current();
+      }, 250);
+    };
 
     subscribeDaemonEvents((event, payload) => {
       if (!active) return;
       if (event === 'event.db_changed' || event === 'event.new_mail') {
-        refreshRef.current();
+        scheduleRefresh();
       } else if (event === 'event.sync_progress') {
         const phase = String(payload.phase ?? '');
         const msg = typeof payload.message === 'string' ? payload.message : '';
@@ -387,6 +476,7 @@ export default function App() {
 
     return () => {
       active = false;
+      if (dbRefreshTimer !== null) window.clearTimeout(dbRefreshTimer);
       unlistenDaemon?.();
       unlistenFlush?.();
     };
@@ -586,14 +676,12 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (scope !== 'trash') {
-      setTrashSelectMode(false);
-      setSelectedTrashIds(new Set());
-    }
+    setTrashSelectMode(false);
+    setSelectedTrashIds(new Set());
   }, [scope]);
 
   useEffect(() => {
-    if (scope !== 'trash') return;
+    if (!trashSelectMode) return;
     const validIds = new Set(messages.map((m) => m.id));
     setSelectedTrashIds((prev) => {
       let changed = false;
@@ -607,7 +695,167 @@ export default function App() {
       }
       return changed ? next : prev;
     });
-  }, [scope, messages]);
+  }, [trashSelectMode, messages]);
+
+  const resolveAllMemberIds = async (msg: MessageListItem): Promise<string[]> => {
+    const idSet = new Set<string>([msg.id]);
+    const groupIds = effectiveGrouping ? correspondentGroupIds.get(msg.id) : undefined;
+    const seedItems: MessageListItem[] = [];
+    if (groupIds && groupIds.length > 0) {
+      const gSet = new Set(groupIds);
+      for (const m of messages) {
+        if (gSet.has(m.id)) {
+          idSet.add(m.id);
+          seedItems.push(m);
+        }
+      }
+      for (const gid of groupIds) idSet.add(gid);
+    } else {
+      seedItems.push(msg);
+    }
+    if (threaded) {
+      const threadKeys = new Set<string>();
+      for (const item of seedItems) {
+        if (item.thread_count > 1 && item.thread_key) {
+          threadKeys.add(item.thread_key);
+        }
+      }
+      if (threadKeys.size > 0) {
+        const lists = await Promise.all(
+          Array.from(threadKeys).map((k) => getThreadMessages(k).catch(() => []))
+        );
+        for (const list of lists) {
+          for (const d of list) idSet.add(d.id);
+        }
+      }
+    }
+    return Array.from(idSet);
+  };
+
+  const handleBatchMarkRead = async (ids: string[], isRead: boolean, clearAfter = false) => {
+    if (ids.length === 0) return;
+    try {
+      await daemonCall('message.mark_read', {
+        message_ids: ids,
+        value: isRead,
+      });
+      if (!isRead && selectedId && ids.includes(selectedId)) {
+        lastAutoReadIdRef.current = selectedId;
+      }
+      const idSet = new Set(ids);
+      setMessages((prev) =>
+        prev.map((m) => (idSet.has(m.id) ? { ...m, is_read: isRead } : m))
+      );
+      setThreadDetails((prev) =>
+        prev.map((m) => (idSet.has(m.id) ? { ...m, is_read: isRead } : m))
+      );
+      if (clearAfter) {
+        setSelectedTrashIds(new Set());
+        setTrashSelectMode(false);
+      }
+      showToast(
+        ids.length > 1
+          ? `已将 ${ids.length} 封邮件标为${isRead ? '已读' : '未读'}`
+          : `已标为${isRead ? '已读' : '未读'}`
+      );
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`标记失败：${String(e)}`);
+    }
+  };
+
+  const openCustomContextMenu = useCallback((x: number, y: number, items: ContextMenuItem[]) => {
+    setContextMenu({ x, y, items });
+  }, []);
+
+  const handleRowContextMenu = (e: React.MouseEvent, msg: MessageListItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const groupIds = effectiveGrouping ? correspondentGroupIds.get(msg.id) : undefined;
+    const targetIds = groupIds && groupIds.length > 1 ? groupIds : [msg.id];
+    const isGroup = targetIds.length > 1;
+    const items: ContextMenuItem[] = [
+      {
+        label: '打开阅读',
+        icon: <MailOpen className="h-3.5 w-3.5" />,
+        onClick: () => setSelectedId(msg.id),
+      },
+      {
+        label: isGroup
+          ? msg.is_read
+            ? `整组标为未读 (${targetIds.length} 封)`
+            : `整组标为已读 (${targetIds.length} 封)`
+          : msg.is_read
+            ? '标为未读'
+            : '标为已读',
+        icon: msg.is_read ? <Mail className="h-3.5 w-3.5" /> : <MailOpen className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onClick: async () => {
+          const allIds = await resolveAllMemberIds(msg);
+          await handleBatchMarkRead(allIds, !msg.is_read);
+        },
+      },
+      {
+        label: msg.is_starred ? '取消星标' : '添加星标',
+        icon: <Star className={`h-3.5 w-3.5 ${msg.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />,
+        onClick: async () => {
+          await daemonCall('message.toggle_star', {
+            message_ids: [msg.id],
+            value: !msg.is_starred,
+          });
+          refreshMetaAndList();
+        },
+      },
+      {
+        label: msg.is_set_aside ? '移出稍后处理' : '稍后处理',
+        icon: <Clock className="h-3.5 w-3.5" />,
+        onClick: async () => {
+          await daemonCall('message.set_aside', {
+            message_id: msg.id,
+            is_set_aside: !msg.is_set_aside,
+            note: msg.set_aside_note ?? null,
+          });
+          refreshMetaAndList();
+        },
+      },
+      {
+        label: '回复',
+        icon: <Reply className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onClick: async () => {
+          const detail = await getMessageDetail(msg.id);
+          if (detail) {
+            setComposeMode('reply');
+            setComposeReplyTo(detail);
+            setComposeOpen(true);
+          }
+        },
+      },
+      {
+        label: scope === 'trash' ? '彻底删除…' : '移至已删除',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: async () => {
+          if (scope === 'trash') {
+            requestTrashDelete(targetIds, isGroup ? `选中的 ${targetIds.length} 封邮件` : `「${msg.subject || '(无主题)'}」`);
+          } else {
+            await daemonCall('message.delete', {
+              message_ids: targetIds,
+              permanent: false,
+            });
+            if (selectedId && targetIds.includes(selectedId)) {
+              setSelectedId(null);
+              setThreadDetails([]);
+            }
+            showToast(isGroup ? `已将 ${targetIds.length} 封邮件移至已删除` : '已移至已删除');
+            refreshMetaAndList();
+          }
+        },
+      },
+    ];
+    openCustomContextMenu(e.clientX, e.clientY, items);
+  };
 
   const toggleTrashSelect = (id: string) => {
     setSelectedTrashIds((prev) => {
@@ -741,7 +989,14 @@ export default function App() {
   const sidebarCollapsed = floatingRail && !railHovered;
 
   return (
-    <div className="lg-root flex h-screen w-screen flex-col overflow-hidden text-slate-900 dark:text-slate-100">
+    <div
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+      }}
+      className="lg-root flex h-screen w-screen flex-col overflow-hidden text-slate-900 dark:text-slate-100"
+    >
       <div className="lg-blob b1" />
       <div className="lg-blob b2" />
       <div className="lg-blob b3" />
@@ -942,25 +1197,25 @@ export default function App() {
                   />
                   <span className="truncate">{acc.display_name || acc.email}</span>
                 </div>
-                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                <div className="flex shrink-0 items-center gap-0.5">
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
                       setEditingAccount(acc);
                       setAccountModalOpen(true);
                     }}
-                    title={`编辑账号 ${acc.email}`}
-                    className="rounded p-0.5 text-slate-400 hover:bg-black/5 hover:text-brand-600 dark:hover:bg-white/10 dark:hover:text-blue-400"
+                    title={`邮箱设置（仅针对 ${acc.email}）`}
+                    className="rounded p-0.5 text-slate-400 transition hover:bg-black/5 hover:text-brand-600 dark:hover:bg-white/10 dark:hover:text-blue-400"
                   >
-                    <Pencil className="h-3 w-3" />
+                    <Settings className="h-3 w-3" />
                   </button>
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
                       handleRemoveAccount(acc);
                     }}
-                    title={`删除账号 ${acc.email}`}
-                    className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                    title={`移除账号 ${acc.email}`}
+                    className="rounded p-0.5 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -1012,14 +1267,14 @@ export default function App() {
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
-            title="设置与性能监控"
+            title="全局设置与性能监控"
             className="flex h-9 w-full items-center overflow-hidden rounded-xl text-slate-600 transition hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/10"
           >
             <span className="flex h-9 w-10 shrink-0 items-center justify-center">
               <Settings className="h-4 w-4" />
             </span>
             <span className={`whitespace-nowrap transition-opacity duration-200 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-75'}`}>
-              设置
+              全局设置
             </span>
           </button>
         </div>
@@ -1040,71 +1295,90 @@ export default function App() {
             />
           </div>
 
-          {scope === 'trash' && (
-            <div className="space-y-1.5 rounded-xl bg-rose-50/70 px-2.5 py-2 text-[11px] dark:bg-rose-950/30">
-              {trashSelectMode ? (
-                <div className="flex items-center justify-between gap-2">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-rose-700 dark:text-rose-200">
-                    <input
-                      type="checkbox"
-                      checked={messages.length > 0 && selectedTrashIds.size === messages.length}
-                      onChange={toggleSelectAllTrash}
-                      className="h-3.5 w-3.5 accent-rose-600"
-                    />
-                    <span>已选 {selectedTrashIds.size} 封</span>
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() =>
-                        requestTrashDelete(
-                          Array.from(selectedTrashIds),
-                          `选中的 ${selectedTrashIds.size} 封邮件`,
-                          true
-                        )
-                      }
-                      disabled={selectedTrashIds.size === 0}
-                      className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-40"
-                    >
-                      删除所选
-                    </button>
-                    <button
-                      onClick={() => {
-                        setTrashSelectMode(false);
-                        setSelectedTrashIds(new Set());
-                      }}
-                      className="rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-rose-900 dark:bg-slate-900 dark:text-slate-300"
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-rose-700 dark:text-rose-200">
-                    删除时可选择同步远端或仅本地
-                  </span>
-                  {messages.length > 0 && (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        onClick={() => {
-                          setTrashSelectMode(true);
-                          setSelectedTrashIds(new Set());
-                        }}
-                        className="rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200"
-                      >
-                        多选
-                      </button>
-                      <button
-                        onClick={handleEmptyTrash}
-                        className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700"
-                        title="彻底清空已删除邮件"
-                      >
-                        清空
-                      </button>
-                    </div>
-                  )}
+          {scope === 'trash' && !trashSelectMode && (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50/70 px-2.5 py-2 text-[11px] dark:bg-rose-950/30">
+              <span className="text-rose-700 dark:text-rose-200">
+                删除时可选择同步远端或仅本地
+              </span>
+              {messages.length > 0 && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      setTrashSelectMode(true);
+                      setSelectedTrashIds(new Set());
+                    }}
+                    className="rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200"
+                  >
+                    多选
+                  </button>
+                  <button
+                    onClick={handleEmptyTrash}
+                    className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-rose-700"
+                    title="彻底清空已删除邮件"
+                  >
+                    清空
+                  </button>
                 </div>
               )}
+            </div>
+          )}
+
+          {trashSelectMode && scope !== 'drafts' && (
+            <div className="space-y-1.5 rounded-xl border border-blue-200/80 bg-blue-50/80 px-2.5 py-2 text-[11px] dark:border-blue-500/30 dark:bg-blue-950/50">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 font-medium text-blue-800 dark:text-blue-200">
+                  <input
+                    type="checkbox"
+                    checked={messages.length > 0 && selectedTrashIds.size === messages.length}
+                    onChange={toggleSelectAllTrash}
+                    className="h-3.5 w-3.5 accent-brand-600"
+                  />
+                  <span>已选 {selectedTrashIds.size} 封</span>
+                </label>
+                <button
+                  onClick={() => {
+                    setTrashSelectMode(false);
+                    setSelectedTrashIds(new Set());
+                  }}
+                  className="rounded-md px-2 py-0.5 text-[11px] text-slate-500 hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/10"
+                >
+                  取消
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => handleBatchMarkRead(Array.from(selectedTrashIds), true, true)}
+                  disabled={selectedTrashIds.size === 0}
+                  className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-brand-700 disabled:opacity-40"
+                >
+                  <MailOpen className="h-3 w-3" />
+                  标为已读
+                </button>
+                <button
+                  onClick={() => handleBatchMarkRead(Array.from(selectedTrashIds), false, true)}
+                  disabled={selectedTrashIds.size === 0}
+                  className="inline-flex items-center gap-1 rounded-md border border-blue-300/80 bg-white px-2 py-1 text-[11px] font-medium text-blue-700 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500/40 dark:bg-slate-900 dark:text-blue-200"
+                >
+                  <Mail className="h-3 w-3" />
+                  标为未读
+                </button>
+                {scope === 'trash' && (
+                  <button
+                    onClick={() =>
+                      requestTrashDelete(
+                        Array.from(selectedTrashIds),
+                        `选中的 ${selectedTrashIds.size} 封邮件`,
+                        true
+                      )
+                    }
+                    disabled={selectedTrashIds.size === 0}
+                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    删除所选
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1142,6 +1416,22 @@ export default function App() {
               ))}
             </div>
             <div className="flex items-center gap-1">
+              {scope !== 'drafts' && (
+                <button
+                  onClick={() => {
+                    setTrashSelectMode((v) => !v);
+                    setSelectedTrashIds(new Set());
+                  }}
+                  title={trashSelectMode ? '退出多选' : '多选邮件（批量标为已读/未读或删除）'}
+                  className={`rounded p-1 transition ${
+                    trashSelectMode
+                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-500/25 dark:text-blue-300'
+                      : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 onClick={toggleGroupByCorrespondent}
                 title={
@@ -1245,12 +1535,13 @@ export default function App() {
                   <button
                     key={msg.id}
                     onClick={() => {
-                      if (scope === 'trash' && trashSelectMode) {
+                      if (trashSelectMode) {
                         toggleTrashSelect(msg.id);
                       } else {
                         setSelectedId(msg.id);
                       }
                     }}
+                    onContextMenu={(e) => handleRowContextMenu(e, msg)}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -1263,36 +1554,67 @@ export default function App() {
                       selected
                         ? 'row-selected'
                         : trashChecked && trashSelectMode
-                          ? 'bg-rose-50/60 dark:bg-rose-950/20'
-                          : 'hover:bg-slate-50 dark:hover:bg-white/[0.04]'
+                          ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                          : !msg.is_read
+                            ? 'bg-blue-50/70 hover:bg-blue-100/70 dark:bg-blue-500/[0.11] dark:hover:bg-blue-500/[0.17]'
+                            : 'hover:bg-slate-50 dark:hover:bg-white/[0.04]'
                     }`}
                   >
-                    {!msg.is_read && !(scope === 'trash' && trashSelectMode) && (
-                      <span className="absolute left-1 top-3 bottom-3 w-[3px] rounded-full bg-brand-500" />
+                    {!msg.is_read && !trashSelectMode && (
+                      <span className="absolute left-0.5 top-2.5 bottom-2.5 w-[4px] rounded-full bg-blue-600 dark:bg-blue-400" />
                     )}
-                    {scope === 'trash' && trashSelectMode ? (
+                    {trashSelectMode ? (
                       <input
                         type="checkbox"
                         checked={trashChecked}
                         onChange={() => toggleTrashSelect(msg.id)}
                         onClick={(e) => e.stopPropagation()}
-                        className="h-4 w-4 shrink-0 accent-rose-600"
+                        className="h-4 w-4 shrink-0 accent-brand-600"
                       />
                     ) : (
-                      <div
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white shadow-sm"
-                        style={{ backgroundColor: avatarColor(msg.from_addr || msg.from_name) }}
-                      >
-                        {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+                      <div className="relative shrink-0">
+                        <div
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-semibold text-white shadow-sm"
+                          style={{ backgroundColor: avatarColor(msg.from_addr || msg.from_name) }}
+                        >
+                          {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+                        </div>
+                        {!msg.is_read && (
+                          <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:bg-blue-400 dark:ring-[#121214]" />
+                        )}
                       </div>
                     )}
                     <div className="min-w-0 flex-1">
                     <div className="flex w-full items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
+                        {!msg.is_read && (() => {
+                          const groupUnread = effectiveGrouping
+                            ? correspondentUnreadCounts.get(msg.id) ?? 1
+                            : 1;
+                          return (
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              title={
+                                effectiveGrouping && groupUnread > 1
+                                  ? `组内还有 ${groupUnread} 封未读，点击全部标为已读`
+                                  : '点击标为已读'
+                              }
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                const allIds = await resolveAllMemberIds(msg);
+                                await handleBatchMarkRead(allIds, true);
+                              }}
+                              className="shrink-0 cursor-pointer rounded-full bg-blue-600 px-1.5 py-[1px] text-[9px] font-bold leading-tight text-white transition hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400"
+                            >
+                              {groupUnread > 1 ? `未读 ${groupUnread}` : '未读'}
+                            </span>
+                          );
+                        })()}
                         <span
                           className={`truncate text-xs ${
                             !msg.is_read
-                              ? 'font-bold text-slate-900 dark:text-white'
+                              ? 'font-bold text-slate-950 dark:text-white'
                               : 'font-medium text-slate-700 dark:text-slate-200'
                           }`}
                         >
@@ -1304,7 +1626,13 @@ export default function App() {
                           </span>
                         )}
                       </div>
-                      <span className="shrink-0 text-[10px] text-slate-400 dark:text-slate-500">
+                      <span
+                        className={`shrink-0 text-[10px] ${
+                          !msg.is_read
+                            ? 'font-semibold text-blue-600 dark:text-blue-300'
+                            : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
                         {formatRelativeTime(msg.sent_at)}
                       </span>
                     </div>
@@ -1313,7 +1641,7 @@ export default function App() {
                       <span
                         className={`truncate text-xs ${
                           !msg.is_read
-                            ? 'font-semibold text-slate-800 dark:text-slate-100'
+                            ? 'font-bold text-slate-900 dark:text-white'
                             : 'text-slate-600 dark:text-slate-300'
                         }`}
                       >
@@ -1336,31 +1664,65 @@ export default function App() {
                     </div>
 
                     {!compact && (
-                      <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      <div
+                        className={`mt-0.5 truncate text-[11px] ${
+                          !msg.is_read
+                            ? 'text-slate-700 dark:text-slate-300'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
                         {msg.snippet}
                       </div>
                     )}
                     </div>
-                    {scope === 'trash' && !trashSelectMode && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        title="彻底删除此邮件"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
+                    {!trashSelectMode && (
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          title={msg.is_read ? '标为未读' : '标为已读'}
+                          onClick={async (e) => {
                             e.stopPropagation();
-                            requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
-                          }
-                        }}
-                        className="shrink-0 rounded-lg p-1.5 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </span>
+                            const allIds = await resolveAllMemberIds(msg);
+                            await handleBatchMarkRead(allIds, !msg.is_read);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleBatchMarkRead([msg.id], !msg.is_read);
+                            }
+                          }}
+                          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-blue-100 hover:text-blue-600 dark:hover:bg-blue-500/20 dark:hover:text-blue-300"
+                        >
+                          {msg.is_read ? (
+                            <Mail className="h-3.5 w-3.5" />
+                          ) : (
+                            <MailOpen className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                        {scope === 'trash' && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            title="彻底删除此邮件"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                requestTrashDelete([msg.id], `「${msg.subject || '(无主题)'}」`);
+                              }
+                            }}
+                            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </span>
+                        )}
+                      </div>
                     )}
                   </button>
                 );
@@ -1376,6 +1738,8 @@ export default function App() {
           messages={threadDetails}
           isDark={isDark}
           isTrashView={scope === 'trash'}
+          onToggleRead={(ids, isRead) => handleBatchMarkRead(ids, isRead)}
+          onOpenContextMenu={openCustomContextMenu}
           onRequestTrashDelete={(ids, label) => requestTrashDelete(ids, label)}
           onReply={(msg, mode) => {
             setComposeMode(mode);
@@ -1439,6 +1803,8 @@ export default function App() {
           onGlassIntensityChange={setGlassIntensity}
           floatingRail={floatingRail}
           onFloatingRailChange={setFloatingRail}
+          autoMarkReadSecs={autoMarkReadSecs}
+          onAutoMarkReadSecsChange={setAutoMarkReadSecs}
           onClose={() => setSettingsOpen(false)}
           onConfigSaved={setConfig}
           onThemePreview={(theme) => setConfig((prev) => (prev ? { ...prev, theme } : prev))}
@@ -1486,6 +1852,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
       {/* Undo-send bar */}
       {undoBanner && (

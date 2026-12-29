@@ -9,6 +9,8 @@ import {
   ExternalLink,
   Forward,
   Link2,
+  Mail,
+  MailOpen,
   Paperclip,
   Reply,
   ReplyAll,
@@ -59,8 +61,9 @@ function linkifyPlainSegment(segment: string): string {
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
       return match;
     }
-    const safeHref = escapeAttr(url);
-    return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${trailing}`;
+    const unescaped = url.replace(/&amp;/gi, '&');
+    const safeHref = escapeAttr(unescaped);
+    return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(unescaped)}</a>${trailing}`;
   });
 }
 
@@ -101,12 +104,16 @@ function extractHttpLinks(html: string): string[] {
   return Array.from(found);
 }
 
+import type { ContextMenuItem } from './ContextMenu';
+
 interface Props {
   messages: MessageDetail[];
   isDark: boolean;
   isTrashView?: boolean;
+  onToggleRead?: (ids: string[], isRead: boolean) => void;
   onRequestTrashDelete?: (messageIds: string[], label: string) => void;
   onReply: (msg: MessageDetail, mode: 'reply' | 'replyAll' | 'forward') => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuItem[]) => void;
   onRefresh: () => void;
   onToast: (text: string) => void;
 }
@@ -115,8 +122,10 @@ export const MessageView: React.FC<Props> = ({
   messages,
   isDark,
   isTrashView = false,
+  onToggleRead,
   onRequestTrashDelete,
   onReply,
+  onOpenContextMenu,
   onRefresh,
   onToast,
 }) => {
@@ -130,29 +139,39 @@ export const MessageView: React.FC<Props> = ({
     fromAddr: string;
   } | null>(null);
 
-  const isSingle = messages.length === 1;
-  const primary = messages[0];
+  const orderedMessages = useMemo(
+    () => [...messages].sort((a, b) => (b.sent_at || 0) - (a.sent_at || 0)),
+    [messages]
+  );
+  const isSingle = orderedMessages.length === 1;
+  const primary = orderedMessages[0];
+  const hasAnyUnread = orderedMessages.some((m) => !m.is_read);
+  const messageIdKey = orderedMessages.map((m) => m.id).join('|');
 
   useEffect(() => {
-    if (messages.length === 0) {
+    if (orderedMessages.length === 0) {
       setExpandedIds(new Set());
-    } else if (messages.length === 1) {
-      setExpandedIds(new Set([messages[0].id]));
     } else {
-      setExpandedIds(new Set([messages[0].id]));
+      setExpandedIds(new Set([orderedMessages[0].id]));
     }
-  }, [messages]);
+    // Only reset expanded cards when switching to a different message/thread set
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messageIdKey]);
 
-  const toggleExpand = (id: string) => {
+  const toggleExpand = (msg: MessageDetail) => {
+    const willExpand = !expandedIds.has(msg.id);
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
+      if (next.has(msg.id)) {
+        next.delete(msg.id);
       } else {
-        next.add(id);
+        next.add(msg.id);
       }
       return next;
     });
+    if (willExpand && !msg.is_read && onToggleRead) {
+      onToggleRead([msg.id], true);
+    }
   };
 
   const handleCopyOtp = async (code: string) => {
@@ -324,6 +343,32 @@ export const MessageView: React.FC<Props> = ({
           >
             <Clock className="h-4 w-4" />
           </ActionBtn>
+          {onToggleRead && (
+            <ActionBtn
+              onClick={() =>
+                onToggleRead(
+                  messages.map((m) => m.id),
+                  hasAnyUnread
+                )
+              }
+              active={hasAnyUnread}
+              title={
+                isSingle
+                  ? hasAnyUnread
+                    ? '标为已读'
+                    : '标为未读'
+                  : hasAnyUnread
+                    ? `全部标为已读 (${messages.length} 封)`
+                    : `全部标为未读 (${messages.length} 封)`
+              }
+            >
+              {hasAnyUnread ? (
+                <MailOpen className="h-4 w-4" />
+              ) : (
+                <Mail className="h-4 w-4" />
+              )}
+            </ActionBtn>
+          )}
           <ActionBtn
             onClick={() => handleToggleStar(primary)}
             active={primary.is_starred}
@@ -366,7 +411,7 @@ export const MessageView: React.FC<Props> = ({
           isSingle ? 'flex flex-col' : ''
         }`}
       >
-        {messages.map((msg) => {
+        {orderedMessages.map((msg) => {
           const allowOnce = allowOnceIds.has(msg.id);
           const expanded = isSingle || expandedIds.has(msg.id);
           return (
@@ -376,7 +421,22 @@ export const MessageView: React.FC<Props> = ({
               isDark={isDark}
               isSingle={isSingle}
               expanded={expanded}
-              onToggleExpand={() => toggleExpand(msg.id)}
+              onToggleExpand={() => toggleExpand(msg)}
+              onToggleRead={onToggleRead ? (isRead) => onToggleRead([msg.id], isRead) : undefined}
+              onOpenContextMenu={onOpenContextMenu}
+              onReply={(mode) => onReply(msg, mode)}
+              onCopyBody={async () => {
+                const raw = msg.text_plain?.trim();
+                const text =
+                  raw ||
+                  msg.html_sanitized
+                    .replace(/<br\s*\/?>/gi, '\n')
+                    .replace(/<\/p>/gi, '\n\n')
+                    .replace(/<[^>]+>/g, '')
+                    .trim();
+                await copyText(text);
+                onToast('已复制邮件正文');
+              }}
               allowOnce={allowOnce}
               onLoadImagesOnce={() =>
                 setPendingImageAction({
@@ -513,6 +573,10 @@ const EmailCard: React.FC<{
   isSingle: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
+  onToggleRead?: (isRead: boolean) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuItem[]) => void;
+  onReply: (mode: 'reply' | 'replyAll' | 'forward') => void;
+  onCopyBody: () => void;
   allowOnce: boolean;
   onLoadImagesOnce: () => void;
   onTrustSender: () => void;
@@ -525,6 +589,10 @@ const EmailCard: React.FC<{
   isSingle,
   expanded,
   onToggleExpand,
+  onToggleRead,
+  onOpenContextMenu,
+  onReply,
+  onCopyBody,
   allowOnce,
   onLoadImagesOnce,
   onTrustSender,
@@ -562,18 +630,65 @@ const EmailCard: React.FC<{
 
   const nonInlineAttachments = msg.attachments.filter((a) => !a.is_inline);
 
+  const handleCardContextMenu = (e: React.MouseEvent, selectedText?: string) => {
+    if (!onOpenContextMenu) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [];
+    if (selectedText) {
+      items.push({
+        label: '复制选中内容',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onClick: () => copyText(selectedText),
+      });
+    }
+    items.push({
+      label: '复制邮件正文',
+      icon: <Copy className="h-3.5 w-3.5" />,
+      onClick: onCopyBody,
+    });
+    items.push({
+      label: '回复此邮件',
+      icon: <Reply className="h-3.5 w-3.5" />,
+      dividerBefore: true,
+      onClick: () => onReply('reply'),
+    });
+    items.push({
+      label: '转发此邮件',
+      icon: <Forward className="h-3.5 w-3.5" />,
+      onClick: () => onReply('forward'),
+    });
+    if (onToggleRead) {
+      items.push({
+        label: msg.is_read ? '标为未读' : '标为已读',
+        icon: msg.is_read ? <Mail className="h-3.5 w-3.5" /> : <MailOpen className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onClick: () => onToggleRead(!msg.is_read),
+      });
+    }
+    items.push({
+      label: '导出此封 (.eml)',
+      icon: <Download className="h-3.5 w-3.5" />,
+      onClick: onExportOne,
+    });
+    onOpenContextMenu(e.clientX, e.clientY, items);
+  };
+
   return (
     <div
-      className={`flex shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200/70 bg-white shadow-sm dark:border-white/[0.07] dark:bg-[#1a1a1e] ${
-        isSingle ? 'min-h-full' : ''
-      }`}
+      className={`flex shrink-0 flex-col overflow-hidden rounded-2xl border shadow-sm transition ${
+        !msg.is_read
+          ? 'border-blue-200/90 border-l-[4px] border-l-blue-600 bg-blue-50/40 dark:border-blue-500/30 dark:border-l-blue-400 dark:bg-blue-500/[0.07]'
+          : 'border-slate-200/70 bg-white dark:border-white/[0.07] dark:bg-[#1a1a1e]'
+      } ${isSingle ? 'min-h-full' : ''}`}
     >
       {/* Sender Row */}
       <div
         onClick={!isSingle ? onToggleExpand : undefined}
+        onContextMenu={(e) => handleCardContextMenu(e)}
         className={`flex items-center justify-between gap-3 px-4 py-3 ${
           expanded ? 'border-b border-slate-100 dark:border-slate-800/80' : ''
-        } ${!isSingle ? 'cursor-pointer select-none transition hover:bg-slate-50/80 dark:hover:bg-white/[0.03]' : ''}`}
+        } ${!isSingle ? 'cursor-pointer select-none transition hover:bg-blue-50/50 dark:hover:bg-white/[0.04]' : ''}`}
       >
         <div className="flex min-w-0 items-center gap-3">
           {!isSingle && (
@@ -585,12 +700,28 @@ const EmailCard: React.FC<{
               )}
             </span>
           )}
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-100 text-xs font-semibold text-brand-700 dark:bg-brand-600/25 dark:text-blue-300">
-            {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+          <div className="relative shrink-0">
+            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-100 text-xs font-semibold text-brand-700 dark:bg-brand-600/25 dark:text-blue-300">
+              {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+            </div>
+            {!msg.is_read && (
+              <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:bg-blue-400 dark:ring-[#1a1a1e]" />
+            )}
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {!msg.is_read && (
+                <span className="shrink-0 rounded-full bg-blue-600 px-1.5 py-[1px] text-[9px] font-bold leading-tight text-white dark:bg-blue-500">
+                  未读
+                </span>
+              )}
+              <span
+                className={`truncate text-sm ${
+                  !msg.is_read
+                    ? 'font-bold text-slate-950 dark:text-white'
+                    : 'font-semibold text-slate-900 dark:text-slate-100'
+                }`}
+              >
                 {msg.subject || '(无主题)'}
               </span>
               {!expanded && msg.attachments.length > 0 && (
@@ -602,8 +733,36 @@ const EmailCard: React.FC<{
             </div>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="text-xs text-slate-400">{dateText}</div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <div
+            className={`text-xs ${
+              !msg.is_read
+                ? 'font-semibold text-blue-600 dark:text-blue-300'
+                : 'text-slate-400'
+            }`}
+          >
+            {dateText}
+          </div>
+          {!isSingle && onToggleRead && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleRead(!msg.is_read);
+              }}
+              title={msg.is_read ? '标为未读' : '标为已读'}
+              className={`rounded-md p-1 transition ${
+                !msg.is_read
+                  ? 'text-blue-600 hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-500/20'
+                  : 'text-slate-400 hover:bg-slate-100 hover:text-brand-600 dark:hover:bg-slate-800 dark:hover:text-blue-300'
+              }`}
+            >
+              {msg.is_read ? (
+                <Mail className="h-3.5 w-3.5" />
+              ) : (
+                <MailOpen className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           {!isSingle && (
             <button
               onClick={(e) => {
@@ -727,17 +886,20 @@ const EmailCard: React.FC<{
  * tell the new reply from the quoted original at a glance.
  */
 function formatReplyAndQuote(html: string): string {
+  // Skip expensive parsing on huge newsletter/marketing HTML payloads
+  if (html.length > 150_000) return html;
+
   const quoteCard = (quoteContent: string, headerHint = '引用原文') => {
     const cleaned = quoteContent.trim();
     if (!cleaned) return '';
     return `<details class="sym-quote-card" open><summary class="sym-quote-summary"><span class="sym-quote-badge">原文</span><span class="sym-quote-hint">${escapeHtml(headerHint)}</span><span class="sym-quote-toggle">点击展开 / 收起</span></summary><div class="sym-quote-body">${cleaned}</div></details>`;
   };
 
-  // 1) Common Chinese / English horizontal reply separators inside HTML or <pre>
+  // 1) Common Chinese / English horizontal reply separators (strictly linear-time, no nested quantifiers!)
   const sepPatterns: RegExp[] = [
-    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*(?:&nbsp;|\s)*[-—–]{2,}\s*(?:原始邮件|Original Message|转发邮件|Forwarded Message)\s*[-—–]{2,}/i,
-    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*在\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[^<\n]{0,80}写道[:：]/i,
-    /(?:<div[^>]*>\s*)*(?:<br\s*\/?>|\r?\n|\s)*On\s+[A-Z][a-z]{2},?\s+[^<\n]{4,100}wrote:/i,
+    /[-—–]{2,}\s{0,6}(?:原始邮件|Original Message|转发邮件|Forwarded Message)\s{0,6}[-—–]{2,}/i,
+    /在\s?\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[^<\n]{0,80}写道[:：]/i,
+    /On\s+[A-Z][a-z]{2},?\s+[^<\n]{4,100}wrote:/i,
   ];
 
   for (const re of sepPatterns) {
@@ -977,7 +1139,7 @@ const EmailBodyShadow: React.FC<{
     // Defensive cleanup: remove any unexpected script tags if present
     shadow.querySelectorAll('script').forEach((el) => el.remove());
 
-    // In dark mode, brighten unreadable dark inline text colors when sitting on a dark/transparent background
+    // In dark mode, brighten unreadable dark inline text colors without layout thrashing
     if (isDark) {
       const parseRgb = (css: string): [number, number, number, number] | null => {
         const m = css.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
@@ -985,32 +1147,39 @@ const EmailBodyShadow: React.FC<{
         return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
       };
       const luminance = ([r, g, b]: [number, number, number, number]) => 0.299 * r + 0.587 * g + 0.114 * b;
+      const bgCache = new WeakMap<HTMLElement, boolean>();
       const effectiveBgIsLight = (node: HTMLElement): boolean => {
-        let cur: HTMLElement | null = node;
-        while (cur) {
-          const parsed = parseRgb(window.getComputedStyle(cur).backgroundColor);
-          if (parsed && parsed[3] > 0.2) {
-            return luminance(parsed) > 150;
-          }
-          cur = cur.parentElement;
+        if (bgCache.has(node)) return bgCache.get(node)!;
+        const parsed = parseRgb(window.getComputedStyle(node).backgroundColor);
+        let result = false;
+        if (parsed && parsed[3] > 0.2) {
+          result = luminance(parsed) > 150;
+        } else if (node.parentElement) {
+          result = effectiveBgIsLight(node.parentElement);
         }
-        return false;
+        bgCache.set(node, result);
+        return result;
       };
 
       const container = shadow.querySelector('.sym-body');
       if (container) {
-        container.querySelectorAll('*').forEach((node) => {
-          const el = node as HTMLElement;
-          if (!el.style) return;
+        // Phase 1: READ only (only elements with inline style or color attribute, capped at 400)
+        const candidates = container.querySelectorAll('[style],[color]');
+        const updates: Array<[HTMLElement, string]> = [];
+        const limit = Math.min(candidates.length, 400);
+        for (let i = 0; i < limit; i++) {
+          const el = candidates[i] as HTMLElement;
           const computed = window.getComputedStyle(el);
           const fg = parseRgb(computed.color);
-          if (!fg) return;
-          const isDarkText = luminance(fg) < 125;
-          if (isDarkText && !effectiveBgIsLight(el)) {
-            const isLink = el.tagName === 'A';
-            el.style.setProperty('color', isLink ? '#60a5fa' : '#e5e7eb', 'important');
+          if (!fg) continue;
+          if (luminance(fg) < 125 && !effectiveBgIsLight(el)) {
+            updates.push([el, el.tagName === 'A' ? '#60a5fa' : '#e5e7eb']);
           }
-        });
+        }
+        // Phase 2: WRITE only (single reflow)
+        for (const [el, color] of updates) {
+          el.style.setProperty('color', color, 'important');
+        }
       }
     }
 

@@ -32,6 +32,7 @@ const defaultConfig: AppConfig = {
   update_repo: 'Obj4ct/SeeYouMail',
   sync_delete_remote: false,
   sync_drafts_remote: false,
+  sync_mode: 'poll_30',
 };
 
 export async function getBootstrapInfo(): Promise<BootstrapInfo> {
