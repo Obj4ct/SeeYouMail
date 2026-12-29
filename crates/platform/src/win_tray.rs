@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::{PlatformError, Result, TrayEvent};
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/tray-32.png");
+const TRAY_ICON_UNREAD_PNG: &[u8] = include_bytes!("../../../assets/icons/tray-32-unread.png");
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
@@ -56,7 +57,8 @@ struct SharedTrayState {
     taskbar_created_msg: AtomicU32,
     alive: AtomicBool,
     on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
-    hicon: Mutex<isize>,
+    hicon_normal: Mutex<isize>,
+    hicon_unread: Mutex<isize>,
 }
 
 pub struct WinTrayHandle {
@@ -76,7 +78,8 @@ impl WinTrayHandle {
             taskbar_created_msg: AtomicU32::new(0),
             alive: AtomicBool::new(true),
             on_event: Arc::new(on_event),
-            hicon: Mutex::new(0),
+            hicon_normal: Mutex::new(0),
+            hicon_unread: Mutex::new(0),
         });
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<isize>>(1);
@@ -146,10 +149,10 @@ impl Drop for WinTrayHandle {
     }
 }
 
-unsafe fn create_embedded_icon() -> HICON {
+unsafe fn create_embedded_icon(bytes: &[u8]) -> HICON {
     let icon = CreateIconFromResourceEx(
-        TRAY_ICON_PNG.as_ptr(),
-        TRAY_ICON_PNG.len() as u32,
+        bytes.as_ptr(),
+        bytes.len() as u32,
         1,
         0x0003_0000,
         32,
@@ -161,6 +164,16 @@ unsafe fn create_embedded_icon() -> HICON {
     } else {
         LoadIconW(ptr::null_mut(), IDI_APPLICATION)
     }
+}
+
+fn active_hicon(shared: &SharedTrayState) -> HICON {
+    let has_unread = shared.unread_count.load(Ordering::Relaxed) > 0;
+    let guard = if has_unread {
+        shared.hicon_unread.lock()
+    } else {
+        shared.hicon_normal.lock()
+    };
+    guard.map(|g| *g as HICON).unwrap_or(ptr::null_mut())
 }
 
 unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
@@ -175,12 +188,13 @@ unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
     Shell_NotifyIconW(NIM_ADD, &nid) != 0
 }
 
-unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) {
+unsafe fn update_tray_icon_and_tooltip(hwnd: HWND, hicon: HICON, tooltip: &str) {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
-    nid.uFlags = NIF_TIP;
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = hicon;
     copy_wide_into(&mut nid.szTip, tooltip);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -298,9 +312,13 @@ unsafe fn run_tray_loop(
         return;
     }
 
-    let hicon = create_embedded_icon();
-    if let Ok(mut guard) = shared.hicon.lock() {
-        *guard = hicon as isize;
+    let hicon_normal = create_embedded_icon(TRAY_ICON_PNG);
+    let hicon_unread = create_embedded_icon(TRAY_ICON_UNREAD_PNG);
+    if let Ok(mut guard) = shared.hicon_normal.lock() {
+        *guard = hicon_normal as isize;
+    }
+    if let Ok(mut guard) = shared.hicon_unread.lock() {
+        *guard = hicon_unread as isize;
     }
 
     let raw_shared = Arc::into_raw(Arc::clone(&shared));
@@ -311,7 +329,7 @@ unsafe fn run_tray_loop(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| "SeeYouMail 思邮".to_string());
-    let _ = add_tray_icon(hwnd, hicon, &tip);
+    let _ = add_tray_icon(hwnd, active_hicon(&shared), &tip);
 
     let _ = tx.send(Ok(hwnd as isize));
 
@@ -322,8 +340,11 @@ unsafe fn run_tray_loop(
     }
 
     remove_tray_icon(hwnd);
-    if !hicon.is_null() {
-        DestroyIcon(hicon);
+    if !hicon_normal.is_null() {
+        DestroyIcon(hicon_normal);
+    }
+    if !hicon_unread.is_null() {
+        DestroyIcon(hicon_unread);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SharedTrayState;
     if !ptr.is_null() {
@@ -346,7 +367,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
     let taskbar_msg = shared.taskbar_created_msg.load(Ordering::Relaxed);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        let hicon = shared.hicon.lock().map(|g| *g as HICON).unwrap_or(ptr::null_mut());
+        let hicon = active_hicon(shared);
         let tip = shared
             .tooltip
             .lock()
@@ -390,7 +411,8 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAY_UPDATE_TIP => {
             if let Ok(tip) = shared.tooltip.lock() {
-                update_tray_tooltip(hwnd, &tip);
+                let hicon = active_hicon(shared);
+                update_tray_icon_and_tooltip(hwnd, hicon, &tip);
             }
             0
         }

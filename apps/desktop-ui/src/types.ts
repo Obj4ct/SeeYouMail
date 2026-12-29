@@ -103,6 +103,7 @@ export interface MessageListItem {
   subject: string;
   from_name: string;
   from_addr: string;
+  to_display?: string;
   snippet: string;
   sent_at: number;
   received_at: number;

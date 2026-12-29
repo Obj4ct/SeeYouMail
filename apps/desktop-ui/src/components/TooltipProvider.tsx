@@ -73,10 +73,21 @@ export const TooltipProvider: React.FC = () => {
 
       timerRef.current = window.setTimeout(() => {
         if (activeElRef.current !== target || !target.isConnected) return;
+        const rect = target.getBoundingClientRect();
+        // Skip redundant tooltips when the button already visibly displays the same label
+        const visibleText = (target.innerText || '').replace(/\s+/g, ' ').trim();
+        const normalizedTip = text.replace(/\s+/g, ' ').trim();
+        if (visibleText && rect.width > 64) {
+          const isExactOrPrefix =
+            normalizedTip === visibleText ||
+            visibleText.startsWith(normalizedTip) ||
+            (preferRight && visibleText.length > 0 && normalizedTip.startsWith(visibleText));
+          if (isExactOrPrefix) return;
+        }
         setPos(null);
         setTip({
           text,
-          anchorRect: target.getBoundingClientRect(),
+          anchorRect: rect,
           preferRight,
         });
       }, SHOW_DELAY_MS);
@@ -134,7 +145,7 @@ export const TooltipProvider: React.FC = () => {
       }
     }
 
-    // Clamp inside viewport
+    // Clamp inside viewport  
     left = Math.max(EDGE_PADDING, Math.min(left, vw - tipRect.width - EDGE_PADDING));
     top = Math.max(EDGE_PADDING, Math.min(top, vh - tipRect.height - EDGE_PADDING));
 

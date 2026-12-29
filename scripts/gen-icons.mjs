@@ -102,7 +102,8 @@ function blend(dst, idx, r, g, b, a) {
   dst[idx + 3] = Math.round(outA * 255);
 }
 
-function renderIcon(size) {
+function renderIcon(size, variant = 'normal') {
+  const isUnread = variant === 'unread';
   const buf = Buffer.alloc(size * size * 4);
   const scale = size / 256;
   const aa = Math.max(0.8, 1.3 / scale);
@@ -113,14 +114,14 @@ function renderIcon(size) {
       const py = (y + 0.5) / scale;
       const idx = (y * size + x) * 4;
 
-      // Rounded square background gradient (#2563EB -> #0EA5E9)
+      // Rounded square background gradient (normal: #2563EB -> #0EA5E9, unread: #EF4444 -> #DC2626)
       const bgD = roundedRectSdf(px, py, 128, 128, 112, 112, 52);
       if (bgD < aa) {
         const alpha = Math.max(0, Math.min(1, 0.5 - bgD / (aa * 1.4)));
         const t = Math.max(0, Math.min(1, (px + py) / 512));
-        const r = Math.round(37 + (14 - 37) * t);
-        const g = Math.round(99 + (165 - 99) * t);
-        const b = Math.round(235 + (233 - 235) * t);
+        const r = isUnread ? Math.round(239 + (220 - 239) * t) : Math.round(37 + (14 - 37) * t);
+        const g = isUnread ? Math.round(68 + (38 - 68) * t) : Math.round(99 + (165 - 99) * t);
+        const b = isUnread ? Math.round(68 + (38 - 68) * t) : Math.round(235 + (233 - 235) * t);
         blend(buf, idx, r, g, b, alpha);
       }
 
@@ -129,9 +130,9 @@ function renderIcon(size) {
       if (envD < aa) {
         const alpha = Math.max(0, Math.min(1, 0.5 - envD / (aa * 1.4)));
         const t = Math.max(0, Math.min(1, (py - 72) / 112));
-        const r = Math.round(255 - 22 * t);
-        const g = Math.round(255 - 10 * t);
-        const b = 255;
+        const r = isUnread ? 255 : Math.round(255 - 22 * t);
+        const g = isUnread ? Math.round(255 - 18 * t) : Math.round(255 - 10 * t);
+        const b = isUnread ? Math.round(255 - 18 * t) : 255;
         blend(buf, idx, r, g, b, alpha);
       }
 
@@ -142,10 +143,14 @@ function renderIcon(size) {
       const flapD = Math.min(d1, d2) - strokeHalf;
       if (flapD < aa) {
         const alpha = Math.max(0, Math.min(1, 0.5 - flapD / (aa * 1.4)));
-        blend(buf, idx, 29, 78, 216, alpha);
+        if (isUnread) {
+          blend(buf, idx, 185, 28, 28, alpha);
+        } else {
+          blend(buf, idx, 29, 78, 216, alpha);
+        }
       }
 
-      // Emerald live-sync dot at top-right
+      // Status dot at top-right (normal: emerald, unread: bright amber-gold alert)
       const dotDist = Math.hypot(px - 196, py - 72);
       const ringD = dotDist - 23;
       if (ringD < aa) {
@@ -155,7 +160,11 @@ function renderIcon(size) {
       const coreD = dotDist - 16.5;
       if (coreD < aa) {
         const alpha = Math.max(0, Math.min(1, 0.5 - coreD / (aa * 1.4)));
-        blend(buf, idx, 16, 185, 129, alpha);
+        if (isUnread) {
+          blend(buf, idx, 250, 204, 21, alpha);
+        } else {
+          blend(buf, idx, 16, 185, 129, alpha);
+        }
       }
     }
   }
@@ -189,6 +198,7 @@ function buildIco(pngEntries) {
 
 const png16 = renderIcon(16);
 const png32 = renderIcon(32);
+const png32Unread = renderIcon(32, 'unread');
 const png64 = renderIcon(64);
 const png128 = renderIcon(128);
 const png256 = renderIcon(256);
@@ -201,6 +211,7 @@ const ico = buildIco([
 ]);
 
 fs.writeFileSync(path.join(assetIconsDir, 'tray-32.png'), png32);
+fs.writeFileSync(path.join(assetIconsDir, 'tray-32-unread.png'), png32Unread);
 fs.writeFileSync(path.join(assetIconsDir, 'icon-128.png'), png128);
 fs.writeFileSync(path.join(assetIconsDir, 'icon-256.png'), png256);
 fs.writeFileSync(path.join(assetIconsDir, 'seeyoumail.ico'), ico);

@@ -543,8 +543,17 @@ async fn dispatch_rpc(
             .unwrap())
         }
         methods::SYNC_TRIGGER => {
-            let _p: SyncTriggerParams = serde_json::from_value(params).unwrap_or_default();
-            state.trigger_sync.notify_waiters();
+            let p: SyncTriggerParams = serde_json::from_value(params).unwrap_or_default();
+            if let Some(fid) = p.folder_id {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(e) = crate::sync_engine::sync_single_folder(&bg_state, &fid).await {
+                        tracing::warn!("On-demand folder sync failed for {fid}: {e}");
+                    }
+                });
+            } else {
+                state.trigger_sync.notify_waiters();
+            }
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
         }
         methods::SYNC_FETCH_BODY => {
@@ -568,6 +577,11 @@ async fn dispatch_rpc(
         methods::MESSAGE_MARK_READ => {
             let p: MessageIdsFlagParams = parse_params(params)?;
             let val = if p.value { 1 } else { 0 };
+            // Group remote targets by account_id -> (acc, secret_ref, folder_remote -> uids)
+            let mut by_account: std::collections::HashMap<
+                String,
+                (AccountSummary, String, std::collections::HashMap<String, Vec<u32>>),
+            > = std::collections::HashMap::new();
             {
                 let conn = state.db.lock().unwrap();
                 for mid in &p.message_ids {
@@ -575,7 +589,84 @@ async fn dispatch_rpc(
                         "UPDATE messages SET is_read = ?1 WHERE id = ?2",
                         params![val, mid],
                     );
+                    if let Ok((acc_id, folder_remote, uid)) = conn.query_row(
+                        "SELECT m.account_id, f.remote_name, m.remote_uid
+                         FROM messages m JOIN folders f ON m.folder_id = f.id
+                         WHERE m.id = ?1",
+                        params![mid],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)? as u32,
+                            ))
+                        },
+                    ) {
+                        if uid > 0 && uid < 2_000_000_000 {
+                            if let Some(entry) = by_account.get_mut(&acc_id) {
+                                entry.2.entry(folder_remote).or_default().push(uid);
+                            } else if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
+                                if acc.enabled && acc.provider_id != "demo" {
+                                    let mut folders_map = std::collections::HashMap::new();
+                                    folders_map.insert(folder_remote, vec![uid]);
+                                    by_account.insert(acc_id, (acc, secret_ref, folders_map));
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if !by_account.is_empty() {
+                let bg_state = Arc::clone(state);
+                let add_seen = p.value;
+                tokio::spawn(async move {
+                    for (_acc_id, (acc, secret_ref, folders_map)) in by_account {
+                        if let Ok(secret) =
+                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        {
+                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                            match imap::connect_and_login(
+                                &acc.imap_host,
+                                acc.imap_port,
+                                acc.imap_tls,
+                                acc.proxy_mode,
+                                acc.proxy_url.as_deref(),
+                                &acc.provider_id,
+                                &acc.email,
+                                &auth,
+                            )
+                            .await
+                            {
+                                Ok(mut session) => {
+                                    for (folder_remote, uids) in folders_map {
+                                        if let Err(e) = imap::update_remote_flags_batch(
+                                            &mut session,
+                                            &folder_remote,
+                                            &uids,
+                                            "\\Seen",
+                                            add_seen,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(
+                                                "Remote IMAP \\Seen sync failed for {} ({} uids): {e}",
+                                                folder_remote,
+                                                uids.len()
+                                            );
+                                        }
+                                    }
+                                    let _ = session.logout().await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Remote IMAP connect failed for \\Seen sync ({}): {e}",
+                                        acc.email
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
             }
             state.notify_db_changed(&["messages", "folders"], None);
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
@@ -583,6 +674,10 @@ async fn dispatch_rpc(
         methods::MESSAGE_TOGGLE_STAR => {
             let p: MessageIdsFlagParams = parse_params(params)?;
             let val = if p.value { 1 } else { 0 };
+            let mut by_account: std::collections::HashMap<
+                String,
+                (AccountSummary, String, std::collections::HashMap<String, Vec<u32>>),
+            > = std::collections::HashMap::new();
             {
                 let conn = state.db.lock().unwrap();
                 for mid in &p.message_ids {
@@ -590,7 +685,75 @@ async fn dispatch_rpc(
                         "UPDATE messages SET is_starred = ?1 WHERE id = ?2",
                         params![val, mid],
                     );
+                    if let Ok((acc_id, folder_remote, uid)) = conn.query_row(
+                        "SELECT m.account_id, f.remote_name, m.remote_uid
+                         FROM messages m JOIN folders f ON m.folder_id = f.id
+                         WHERE m.id = ?1",
+                        params![mid],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)? as u32,
+                            ))
+                        },
+                    ) {
+                        if uid > 0 && uid < 2_000_000_000 {
+                            if let Some(entry) = by_account.get_mut(&acc_id) {
+                                entry.2.entry(folder_remote).or_default().push(uid);
+                            } else if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
+                                if acc.enabled && acc.provider_id != "demo" {
+                                    let mut folders_map = std::collections::HashMap::new();
+                                    folders_map.insert(folder_remote, vec![uid]);
+                                    by_account.insert(acc_id, (acc, secret_ref, folders_map));
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if !by_account.is_empty() {
+                let bg_state = Arc::clone(state);
+                let add_flag = p.value;
+                tokio::spawn(async move {
+                    for (_acc_id, (acc, secret_ref, folders_map)) in by_account {
+                        if let Ok(secret) =
+                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        {
+                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                            if let Ok(mut session) = imap::connect_and_login(
+                                &acc.imap_host,
+                                acc.imap_port,
+                                acc.imap_tls,
+                                acc.proxy_mode,
+                                acc.proxy_url.as_deref(),
+                                &acc.provider_id,
+                                &acc.email,
+                                &auth,
+                            )
+                            .await
+                            {
+                                for (folder_remote, uids) in folders_map {
+                                    if let Err(e) = imap::update_remote_flags_batch(
+                                        &mut session,
+                                        &folder_remote,
+                                        &uids,
+                                        "\\Flagged",
+                                        add_flag,
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            "Remote IMAP \\Flagged sync failed for {}: {e}",
+                                            folder_remote
+                                        );
+                                    }
+                                }
+                                let _ = session.logout().await;
+                            }
+                        }
+                    }
+                });
             }
             state.notify_db_changed(&["messages"], None);
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
@@ -615,14 +778,83 @@ async fn dispatch_rpc(
         }
         methods::MESSAGE_MOVE => {
             let p: MessageMoveParams = parse_params(params)?;
+            let mut move_batches: std::collections::HashMap<
+                String,
+                (AccountSummary, String, std::collections::HashMap<(String, String), Vec<u32>>),
+            > = std::collections::HashMap::new();
             {
                 let conn = state.db.lock().unwrap();
+                let dst_remote: Option<String> = conn
+                    .query_row(
+                        "SELECT remote_name FROM folders WHERE id = ?1",
+                        params![p.target_folder_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
                 for mid in &p.message_ids {
+                    if let Some(dst) = dst_remote.as_deref() {
+                        if let Ok((acc_id, src_remote, uid)) = conn.query_row(
+                            "SELECT m.account_id, f.remote_name, m.remote_uid
+                             FROM messages m JOIN folders f ON m.folder_id = f.id
+                             WHERE m.id = ?1",
+                            params![mid],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)? as u32,
+                                ))
+                            },
+                        ) {
+                            if uid > 0 && uid < 2_000_000_000 && src_remote != dst {
+                                if let Some(entry) = move_batches.get_mut(&acc_id) {
+                                    entry.2.entry((src_remote, dst.to_string())).or_default().push(uid);
+                                } else if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
+                                    if acc.enabled && acc.provider_id != "demo" {
+                                        let mut m = std::collections::HashMap::new();
+                                        m.insert((src_remote, dst.to_string()), vec![uid]);
+                                        move_batches.insert(acc_id, (acc, secret_ref, m));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let _ = conn.execute(
                         "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
                         params![p.target_folder_id, mid],
                     );
                 }
+            }
+            if !move_batches.is_empty() {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    for (_acc_id, (acc, secret_ref, pairs)) in move_batches {
+                        if let Ok(secret) =
+                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        {
+                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                            if let Ok(mut session) = imap::connect_and_login(
+                                &acc.imap_host,
+                                acc.imap_port,
+                                acc.imap_tls,
+                                acc.proxy_mode,
+                                acc.proxy_url.as_deref(),
+                                &acc.provider_id,
+                                &acc.email,
+                                &auth,
+                            )
+                            .await
+                            {
+                                for ((src, dst), uids) in pairs {
+                                    if let Err(e) = imap::move_remote_messages_batch(&mut session, &src, &dst, &uids).await {
+                                        tracing::warn!("Remote IMAP move {src} -> {dst} failed: {e}");
+                                    }
+                                }
+                                let _ = session.logout().await;
+                            }
+                        }
+                    }
+                });
             }
             state.notify_db_changed(&["messages", "folders"], None);
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
@@ -633,6 +865,10 @@ async fn dispatch_rpc(
                 && p.sync_remote
                     .unwrap_or_else(|| state.config.lock().unwrap().sync_delete_remote);
             let mut remote_targets: Vec<(AccountSummary, String, String, u32)> = Vec::new();
+            let mut trash_move_batches: std::collections::HashMap<
+                String,
+                (AccountSummary, String, std::collections::HashMap<(String, String), Vec<u32>>),
+            > = std::collections::HashMap::new();
             {
                 let conn = state.db.lock().unwrap();
                 for mid in &p.message_ids {
@@ -652,7 +888,7 @@ async fn dispatch_rpc(
                                 },
                             ) {
                                 if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
-                                    if acc.enabled && uid > 0 {
+                                    if acc.enabled && acc.provider_id != "demo" && uid > 0 && uid < 2_000_000_000 {
                                         remote_targets.push((acc, secret_ref, folder_remote, uid));
                                     }
                                 }
@@ -660,15 +896,45 @@ async fn dispatch_rpc(
                         }
                         let _ = conn.execute("DELETE FROM messages WHERE id = ?1", params![mid]);
                     } else {
-                        let trash_id: Option<String> = conn
+                        let msg_info = conn
                             .query_row(
-                                "SELECT f.id FROM folders f JOIN messages m ON m.account_id = f.account_id
-                                 WHERE m.id = ?1 AND f.role = 'trash' LIMIT 1",
+                                "SELECT m.account_id, f.remote_name, m.remote_uid
+                                 FROM messages m JOIN folders f ON m.folder_id = f.id
+                                 WHERE m.id = ?1",
                                 params![mid],
-                                |r| r.get(0),
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, i64>(2)? as u32,
+                                    ))
+                                },
                             )
                             .ok();
-                        if let Some(tid) = trash_id {
+                        let trash_folder: Option<(String, String)> = conn
+                            .query_row(
+                                "SELECT f.id, f.remote_name FROM folders f JOIN messages m ON m.account_id = f.account_id
+                                 WHERE m.id = ?1 AND f.role = 'trash'
+                                 ORDER BY CASE WHEN f.remote_name != 'Trash' THEN 0 ELSE 1 END, f.last_synced_uid DESC
+                                 LIMIT 1",
+                                params![mid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .ok();
+                        if let Some((tid, trash_remote)) = trash_folder {
+                            if let Some((acc_id, src_remote, uid)) = msg_info {
+                                if uid > 0 && uid < 2_000_000_000 && src_remote != trash_remote {
+                                    if let Some(entry) = trash_move_batches.get_mut(&acc_id) {
+                                        entry.2.entry((src_remote, trash_remote)).or_default().push(uid);
+                                    } else if let Ok(Some((acc, secret_ref))) = db::get_account(&conn, &acc_id) {
+                                        if acc.enabled && acc.provider_id != "demo" {
+                                            let mut m = std::collections::HashMap::new();
+                                            m.insert((src_remote, trash_remote), vec![uid]);
+                                            trash_move_batches.insert(acc_id, (acc, secret_ref, m));
+                                        }
+                                    }
+                                }
+                            }
                             let _ = conn.execute(
                                 "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
                                 params![tid, mid],
@@ -679,11 +945,44 @@ async fn dispatch_rpc(
                     }
                 }
             }
+            if !trash_move_batches.is_empty() {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    for (_acc_id, (acc, secret_ref, pairs)) in trash_move_batches {
+                        if let Ok(secret) =
+                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        {
+                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                            if let Ok(mut session) = imap::connect_and_login(
+                                &acc.imap_host,
+                                acc.imap_port,
+                                acc.imap_tls,
+                                acc.proxy_mode,
+                                acc.proxy_url.as_deref(),
+                                &acc.provider_id,
+                                &acc.email,
+                                &auth,
+                            )
+                            .await
+                            {
+                                for ((src, dst), uids) in pairs {
+                                    if let Err(e) = imap::move_remote_messages_batch(&mut session, &src, &dst, &uids).await {
+                                        tracing::warn!("Remote IMAP move-to-trash {src} -> {dst} failed: {e}");
+                                    }
+                                }
+                                let _ = session.logout().await;
+                            }
+                        }
+                    }
+                });
+            }
             if !remote_targets.is_empty() {
                 let bg_state = Arc::clone(state);
                 tokio::spawn(async move {
                     for (acc, secret_ref, folder_remote, uid) in remote_targets {
-                        if let Ok(Some(secret)) = bg_state.creds.get_secret(&secret_ref) {
+                        if let Ok(secret) =
+                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        {
                             let auth = imap::auth_from_secret(acc.auth_type, &secret);
                             if let Ok(mut session) = imap::connect_and_login(
                                 &acc.imap_host,

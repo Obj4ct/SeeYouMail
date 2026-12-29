@@ -15,6 +15,11 @@ export interface SavedContact {
 }
 
 const STORAGE_KEY = 'seeyoumail.savedContacts';
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function isValidEmail(raw: string): boolean {
+  return EMAIL_REGEX.test(raw.trim());
+}
 
 export function loadSavedContacts(): SavedContact[] {
   try {
@@ -45,6 +50,7 @@ interface Props {
   contacts: SavedContact[];
   onSaveContact: (email: string, note: string) => void;
   onDeleteContact: (email: string) => void;
+  autoSaveNew?: boolean;
   placeholder?: string;
   onToast: (text: string) => void;
 }
@@ -55,10 +61,12 @@ export const RecipientInput: React.FC<Props> = ({
   contacts,
   onSaveContact,
   onDeleteContact,
+  autoSaveNew = false,
   placeholder = '输入邮箱或搜索备注，回车添加',
   onToast,
 }) => {
   const [draft, setDraft] = useState('');
+  const [formatError, setFormatError] = useState<string | null>(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [editingNoteEmail, setEditingNoteEmail] = useState<string | null>(null);
@@ -107,9 +115,19 @@ export const RecipientInput: React.FC<Props> = ({
   const addEmail = (raw: string) => {
     const email = raw.trim();
     if (!email) return;
+    if (!isValidEmail(email)) {
+      const msg = `邮箱格式不正确：${email}（示例：name@example.com）`;
+      setFormatError(msg);
+      onToast(msg);
+      return;
+    }
+    setFormatError(null);
     const exists = values.some((v) => v.toLowerCase() === email.toLowerCase());
     if (!exists) {
       onChange([...values, email]);
+    }
+    if (autoSaveNew && !contactMap.has(email.toLowerCase())) {
+      onSaveContact(email, '');
     }
     setDraft('');
     setDropdownOpen(false);
@@ -122,13 +140,33 @@ export const RecipientInput: React.FC<Props> = ({
       .filter(Boolean);
     if (parts.length === 0) return;
     const next = [...values];
+    const invalid: string[] = [];
+    let addedAny = false;
     for (const p of parts) {
+      if (!isValidEmail(p)) {
+        invalid.push(p);
+        continue;
+      }
       if (!next.some((v) => v.toLowerCase() === p.toLowerCase())) {
         next.push(p);
+        addedAny = true;
+      }
+      if (autoSaveNew && !contactMap.has(p.toLowerCase())) {
+        onSaveContact(p, '');
       }
     }
-    onChange(next);
-    setDraft('');
+    if (addedAny) {
+      onChange(next);
+    }
+    if (invalid.length > 0) {
+      const msg = `邮箱格式不正确：${invalid.join('、')}（示例：name@example.com）`;
+      setFormatError(msg);
+      onToast(msg);
+      setDraft(invalid.join(', '));
+    } else {
+      setFormatError(null);
+      setDraft('');
+    }
   };
 
   const removeAt = (email: string) => {
@@ -199,7 +237,11 @@ export const RecipientInput: React.FC<Props> = ({
     <div ref={wrapRef} className="relative flex-1">
       <div
         onClick={() => inputRef.current?.focus()}
-        className="flex min-h-[34px] flex-wrap items-center gap-1.5 rounded-lg border border-slate-200/80 bg-transparent px-2 py-1 focus-within:border-brand-500 dark:border-slate-700"
+        className={`flex min-h-[34px] flex-wrap items-center gap-1.5 rounded-lg border bg-transparent px-2 py-1 ${
+          formatError
+            ? 'border-rose-400 focus-within:border-rose-500 dark:border-rose-500/70'
+            : 'border-slate-200/80 focus-within:border-brand-500 dark:border-slate-700'
+        }`}
       >
         {values.map((email) => {
           const saved = contactMap.get(email.toLowerCase());
@@ -254,13 +296,14 @@ export const RecipientInput: React.FC<Props> = ({
           value={draft}
           onChange={(e) => {
             setDraft(e.target.value);
+            if (formatError) setFormatError(null);
             setDropdownOpen(true);
           }}
           onFocus={() => setDropdownOpen(true)}
           onBlur={() => {
-            // Auto-commit valid email typed directly when leaving input
+            // Auto-commit typed email when leaving input; warn if format is invalid
             const trimmed = draft.trim();
-            if (trimmed && trimmed.includes('@')) {
+            if (trimmed) {
               commitDraftTokens(trimmed);
             }
           }}
@@ -269,16 +312,17 @@ export const RecipientInput: React.FC<Props> = ({
           className="min-w-[140px] flex-1 bg-transparent py-0.5 text-xs outline-none placeholder:text-slate-400"
         />
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
           {draft.trim() && (
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => commitDraftTokens(draft)}
               title="添加收件人"
-              className="rounded p-1 text-brand-600 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-white/10"
+              className="inline-flex items-center gap-0.5 rounded-md bg-brand-600/10 px-1.5 py-0.5 text-[11px] font-medium text-brand-700 hover:bg-brand-600 hover:text-white dark:bg-brand-500/20 dark:text-blue-200 dark:hover:bg-brand-600 dark:hover:text-white"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3 w-3" />
+              添加
             </button>
           )}
           <button
@@ -292,6 +336,12 @@ export const RecipientInput: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {formatError && (
+        <div className="mt-1 text-[11px] font-medium text-rose-500 dark:text-rose-400">
+          {formatError}
+        </div>
+      )}
 
       {/* Inline note editor popover for saving a recipient */}
       {editingNoteEmail && (
@@ -347,7 +397,7 @@ export const RecipientInput: React.FC<Props> = ({
 
       {/* Searchable saved contacts dropdown */}
       {dropdownOpen && (
-        <div className="glass-modal absolute left-0 right-0 top-full z-30 mt-1 max-h-48 overflow-y-auto rounded-xl border border-slate-200 p-1 shadow-lg dark:border-slate-700">
+        <div className="glass-pill absolute left-0 right-0 top-full z-30 mt-1 max-h-48 overflow-y-auto rounded-xl border border-slate-200 p-1 shadow-lg dark:border-slate-700">
           {filteredContacts.length === 0 ? (
             <div className="px-3 py-2 text-[11px] text-slate-400">
               {contacts.length === 0

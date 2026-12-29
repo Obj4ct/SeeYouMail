@@ -217,7 +217,7 @@ async fn sync_all_enabled_accounts(state: &Arc<DaemonState>) {
     let _ = trim_working_set();
 }
 
-async fn resolve_secret_or_refresh(
+pub(crate) async fn resolve_secret_or_refresh(
     state: &Arc<DaemonState>,
     acc: &AccountSummary,
     secret_ref: &str,
@@ -296,6 +296,7 @@ async fn sync_single_account(
     let folders = imap::discover_folders(&mut session).await?;
     let mut inbox_id = None;
     let mut inbox_remote = "INBOX".to_string();
+    let mut sent_folder: Option<(String, String)> = None;
 
     {
         let conn = state.db.lock().unwrap();
@@ -310,6 +311,8 @@ async fn sync_single_account(
             if f.role.as_deref() == Some("inbox") {
                 inbox_id = Some(fid);
                 inbox_remote = f.remote_name.clone();
+            } else if f.role.as_deref() == Some("sent") && sent_folder.is_none() {
+                sent_folder = Some((fid, f.remote_name.clone()));
             }
         }
     }
@@ -432,10 +435,187 @@ async fn sync_single_account(
         state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
     }
 
+    // Also sync remote Sent folder so 「已发送」 stays up to date (never triggers unread/toast)
+    if let Some((sfid, sremote)) = sent_folder {
+        let sent_last_uid: u32 = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row(
+                "SELECT COALESCE(last_synced_uid, 0) FROM folders WHERE id = ?1",
+                params![sfid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u32
+        };
+
+        if let Ok(sent_fetched) = imap::fetch_new_messages(&mut session, &sremote, sent_last_uid, 50).await {
+            let mut sent_max_uid = sent_last_uid;
+            let mut sent_added = 0usize;
+            for raw_msg in sent_fetched {
+                if raw_msg.uid > sent_max_uid {
+                    sent_max_uid = raw_msg.uid;
+                }
+                let parsed = mime::parse_raw_message(&raw_msg.raw_bytes, raw_msg.internal_date_unix);
+                let raw_blob = state.blobs.put_bytes(&raw_msg.raw_bytes, "eml").ok();
+                let conn = state.db.lock().unwrap();
+                // Replace any temporary local sent copy matching the same Message-ID
+                if let Some(mid) = parsed.message_id_hdr.as_deref() {
+                    if !mid.is_empty() {
+                        let _ = conn.execute(
+                            "DELETE FROM messages WHERE account_id = ?1 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1 AND role = 'sent') AND remote_uid >= 2000000000 AND message_id_hdr = ?2",
+                            params![acc.id, mid],
+                        );
+                    }
+                }
+                if db::insert_parsed_message(
+                    &conn,
+                    &state.blobs,
+                    &acc.id,
+                    &sfid,
+                    raw_msg.uid,
+                    true,
+                    raw_msg.is_starred,
+                    &parsed,
+                    true,
+                    raw_blob.as_deref(),
+                    None,
+                )
+                .is_ok()
+                {
+                    sent_added += 1;
+                }
+            }
+            if sent_max_uid > sent_last_uid {
+                let conn = state.db.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE folders SET last_synced_uid = ?1 WHERE id = ?2",
+                    params![sent_max_uid as i64, sfid],
+                );
+            }
+            if sent_added > 0 {
+                state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
+            }
+        }
+    }
+
     let _ = session.logout().await;
     state.active_idle_count.fetch_sub(1, Ordering::Relaxed);
     emit_sync_progress(state, &acc.id, None, "idle", synced_count, synced_count, None);
     Ok(synced_count)
+}
+
+/// On-demand sync for any single remote IMAP folder (e.g. Drafts, Spam, Trash, Starred, All Mail, custom labels).
+pub async fn sync_single_folder(state: &Arc<DaemonState>, folder_id: &str) -> Result<usize> {
+    let (acc_id, remote_name, display_name, role, last_uid) = {
+        let conn = state.db.lock().unwrap();
+        conn.query_row(
+            "SELECT account_id, remote_name, display_name, role, COALESCE(last_synced_uid, 0)
+             FROM folders WHERE id = ?1",
+            params![folder_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)? as u32,
+                ))
+            },
+        )?
+    };
+
+    let (acc, secret_ref) = {
+        let conn = state.db.lock().unwrap();
+        db::get_account(&conn, &acc_id)?
+            .ok_or_else(|| CoreError::NotFound("账号不存在".into()))?
+    };
+
+    if !acc.enabled || acc.provider_id == "demo" {
+        return Ok(0);
+    }
+
+    emit_sync_progress(state, &acc.id, Some(folder_id), "connecting", 0, 0, None);
+    let secret = resolve_secret_or_refresh(state, &acc, &secret_ref).await?;
+    let auth = imap::auth_from_secret(acc.auth_type, &secret);
+    let mut session = imap::connect_and_login(
+        &acc.imap_host,
+        acc.imap_port,
+        acc.imap_tls,
+        acc.proxy_mode,
+        acc.proxy_url.as_deref(),
+        &acc.provider_id,
+        &acc.email,
+        &auth,
+    )
+    .await?;
+
+    emit_sync_progress(state, &acc.id, Some(folder_id), "headers", 0, 0, None);
+    let fetched = match imap::fetch_new_messages(&mut session, &remote_name, last_uid, 50).await {
+        Ok(list) => list,
+        Err(e) => {
+            let _ = session.logout().await;
+            emit_sync_progress(state, &acc.id, Some(folder_id), "idle", 0, 0, None);
+            return Err(e);
+        }
+    };
+
+    let total = fetched.len();
+    let mut max_uid = last_uid;
+    let force_read = matches!(role.as_deref(), Some("sent") | Some("drafts"));
+    let is_sent = role.as_deref() == Some("sent");
+
+    for (idx, raw_msg) in fetched.into_iter().enumerate() {
+        if raw_msg.uid > max_uid {
+            max_uid = raw_msg.uid;
+        }
+        let parsed = mime::parse_raw_message(&raw_msg.raw_bytes, raw_msg.internal_date_unix);
+        let raw_blob = state.blobs.put_bytes(&raw_msg.raw_bytes, "eml").ok();
+        let conn = state.db.lock().unwrap();
+        if is_sent {
+            if let Some(mid) = parsed.message_id_hdr.as_deref() {
+                if !mid.is_empty() {
+                    let _ = conn.execute(
+                        "DELETE FROM messages WHERE account_id = ?1 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1 AND role = 'sent') AND remote_uid >= 2000000000 AND message_id_hdr = ?2",
+                        params![acc.id, mid],
+                    );
+                }
+            }
+        }
+        let _ = db::insert_parsed_message(
+            &conn,
+            &state.blobs,
+            &acc.id,
+            folder_id,
+            raw_msg.uid,
+            if force_read { true } else { raw_msg.is_read },
+            raw_msg.is_starred,
+            &parsed,
+            true,
+            raw_blob.as_deref(),
+            None,
+        );
+        drop(conn);
+        emit_sync_progress(state, &acc.id, Some(folder_id), "bodies", idx + 1, total, None);
+    }
+
+    if max_uid > last_uid {
+        let conn = state.db.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE folders SET last_synced_uid = ?1 WHERE id = ?2",
+            params![max_uid as i64, folder_id],
+        );
+    }
+    let _ = session.logout().await;
+
+    if total > 0 {
+        state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
+    }
+    let done_msg = if total > 0 {
+        format!("已同步「{display_name}」：{total} 封邮件")
+    } else {
+        format!("「{display_name}」已是最新")
+    };
+    emit_sync_progress(state, &acc.id, Some(folder_id), "done", total, total, Some(done_msg));
+    Ok(total)
 }
 
 /// On-demand body fetch for older header-only messages.
@@ -620,6 +800,54 @@ async fn process_due_outbox(state: &Arc<DaemonState>) {
             let raw = state.blobs.read_bytes(&item.raw_rfc5322_blob)?;
             smtp::send_raw_smtp(&acc, &auth, &rcpts, &raw).await?;
 
+            // Resolve the account's Sent folder (prefer discovered remote folder over placeholder "Sent")
+            let (sent_fid, sent_remote_name) = {
+                let conn = state.db.lock().unwrap();
+                let existing: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT id, remote_name FROM folders
+                         WHERE account_id = ?1 AND role = 'sent'
+                         ORDER BY CASE WHEN remote_name != 'Sent' THEN 0 ELSE 1 END, last_synced_uid DESC
+                         LIMIT 1",
+                        params![acc.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                if let Some(pair) = existing {
+                    pair
+                } else {
+                    let fid = db::ensure_folder(&conn, &acc.id, "Sent", "已发送", Some("sent"))?;
+                    (fid, "Sent".to_string())
+                }
+            };
+
+            // Insert a local copy immediately so 「已发送」 displays it without waiting for IMAP sync
+            {
+                let parsed = mime::parse_raw_message(&raw, db::now_unix());
+                let conn = state.db.lock().unwrap();
+                let next_local_uid: u32 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(remote_uid), 2000000000) FROM messages WHERE folder_id = ?1 AND remote_uid >= 2000000000",
+                        params![sent_fid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| (v.max(2_000_000_000) + 1) as u32)
+                    .unwrap_or(2_000_000_001);
+                let _ = db::insert_parsed_message(
+                    &conn,
+                    &state.blobs,
+                    &acc.id,
+                    &sent_fid,
+                    next_local_uid,
+                    true,
+                    false,
+                    &parsed,
+                    true,
+                    Some(&item.raw_rfc5322_blob),
+                    None,
+                );
+            }
+
             // Append to remote Sent folder unless provider auto-archives (Gmail/Outlook/QQ)
             let reg = ProviderRegistry::load_with_override(&state.paths.data_dir);
             if !reg.server_auto_saves_sent(&acc.provider_id, &acc.smtp_host) {
@@ -636,7 +864,7 @@ async fn process_due_outbox(state: &Arc<DaemonState>) {
                 )
                 .await
                 {
-                    let _ = imap::append_sent_message(&mut session, "Sent", &raw).await;
+                    let _ = imap::append_sent_message(&mut session, &sent_remote_name, &raw).await;
                     let _ = session.logout().await;
                 }
             }
@@ -656,7 +884,7 @@ async fn process_due_outbox(state: &Arc<DaemonState>) {
                 }
                 drop(conn);
                 emit_outbox_status(state, &item.id, &item.account_id, "sent", item.retry_count, None);
-                state.notify_db_changed(&["outbox_queue", "drafts"], Some(item.account_id));
+                state.notify_db_changed(&["outbox_queue", "drafts", "messages", "folders"], Some(item.account_id));
             }
             Err(e) => {
                 let err_str = e.to_string();

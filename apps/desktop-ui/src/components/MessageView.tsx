@@ -897,7 +897,7 @@ function formatReplyAndQuote(html: string): string {
 
   // 1) Common Chinese / English horizontal reply separators (strictly linear-time, no nested quantifiers!)
   const sepPatterns: RegExp[] = [
-    /[-—–]{2,}\s{0,6}(?:原始邮件|Original Message|转发邮件|Forwarded Message)\s{0,6}[-—–]{2,}/i,
+    /[-—–]{2,}\s{0,6}(?:原始邮件|原邮件|Original Message|转发邮件|Forwarded Message)(?:\s*\([^<\n)]{1,120}\))?\s{0,6}[-—–]{2,}/i,
     /在\s?\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?[^<\n]{0,80}写道[:：]/i,
     /On\s+[A-Z][a-z]{2},?\s+[^<\n]{4,100}wrote:/i,
   ];
@@ -905,16 +905,24 @@ function formatReplyAndQuote(html: string): string {
   for (const re of sepPatterns) {
     const match = re.exec(html);
     if (match && match.index > 0) {
-      const replyPart = html.slice(0, match.index).trim();
-      const rawQuote = html.slice(match.index).trim();
+      const replyPart = html
+        .slice(0, match.index)
+        .replace(/(?:\s*<br\s*\/?>\s*)+$/i, '')
+        .trim();
+      const isDashSep = /^[-—–]{2,}/.test(match[0]);
+      const rawQuote = (isDashSep ? html.slice(match.index + match[0].length) : html.slice(match.index))
+        .replace(/^(?:\s*<br\s*\/?>\s*)+/i, '')
+        .trim();
       // Only split when there is actual visible text in the reply part
       const replyText = replyPart.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
       if (replyText.length > 0 && rawQuote.length > 0) {
-        // Strip leading empty divider tags / <br> from the quote content
-        const headerHint = /Forwarded|转发邮件/i.test(match[0])
-          ? '转发的原始邮件'
-          : '引用原文';
-        const replyBlock = `<div class="sym-reply-wrap"><div class="sym-reply-label">最新回复</div><div class="sym-reply-content">${replyPart}</div></div>`;
+        const senderInParens = /\(([^<\n)]{1,120})\)/.exec(match[0])?.[1]?.trim();
+        const isForward = /Forwarded|转发邮件/i.test(match[0]);
+        const headerHint = senderInParens
+          ? `${isForward ? '转发邮件' : '原邮件'} · ${senderInParens}`
+          : isForward
+            ? '转发的原始邮件'
+            : '引用原文';
         // Avoid leaving an unclosed <pre> tag across split boundary
         const fixReply =
           /<pre\b/i.test(replyPart) && !/<\/pre>/i.test(replyPart)
@@ -924,7 +932,8 @@ function formatReplyAndQuote(html: string): string {
           /<pre\b/i.test(replyPart) && !/<pre\b/i.test(rawQuote) && /<\/pre>/i.test(rawQuote)
             ? `<pre>${rawQuote}`
             : rawQuote;
-        return replyBlock.replace(replyPart, fixReply) + quoteCard(fixQuote, headerHint);
+        const replyBlock = `<div class="sym-reply-wrap"><div class="sym-reply-label">最新回复</div><div class="sym-reply-content">${fixReply}</div></div>`;
+        return replyBlock + quoteCard(fixQuote, headerHint);
       }
     }
   }

@@ -416,7 +416,7 @@ pub async fn fetch_single_raw(
     Err(CoreError::NotFound(format!("远端未找到 UID={uid} 的邮件")))
 }
 
-/// Update `\Seen` or `\Flagged` flag on the remote IMAP server.
+/// Update `\Seen` or `\Flagged` flag on the remote IMAP server for a single UID.
 pub async fn update_remote_flag(
     session: &mut TlsImapSession,
     folder_name: &str,
@@ -424,6 +424,20 @@ pub async fn update_remote_flag(
     flag: &str,
     add: bool,
 ) -> Result<()> {
+    update_remote_flags_batch(session, folder_name, &[uid], flag, add).await
+}
+
+/// Batch-update `\Seen` or `\Flagged` flag on the remote IMAP server for multiple UIDs in one folder.
+pub async fn update_remote_flags_batch(
+    session: &mut TlsImapSession,
+    folder_name: &str,
+    uids: &[u32],
+    flag: &str,
+    add: bool,
+) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     session
         .select(folder_name)
         .await
@@ -433,11 +447,18 @@ pub async fn update_remote_flag(
     } else {
         format!("-FLAGS.SILENT ({flag})")
     };
-    let mut stream = session
-        .uid_store(uid.to_string(), cmd)
-        .await
-        .map_err(|e| CoreError::Protocol(format!("UID STORE 失败: {e}")))?;
-    while let Some(_) = stream.next().await {}
+    for chunk in uids.chunks(100) {
+        let uid_set = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stream = session
+            .uid_store(uid_set, &cmd)
+            .await
+            .map_err(|e| CoreError::Protocol(format!("UID STORE 失败: {e}")))?;
+        while let Some(_) = stream.next().await {}
+    }
     Ok(())
 }
 
@@ -448,6 +469,45 @@ pub async fn delete_remote_message(
     uid: u32,
 ) -> Result<()> {
     update_remote_flag(session, folder_name, uid, "\\Deleted", true).await?;
+    let expunge_stream = session
+        .expunge()
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP EXPUNGE 失败: {e}")))?;
+    futures::pin_mut!(expunge_stream);
+    while let Some(_) = expunge_stream.next().await {}
+    Ok(())
+}
+
+/// Move one or more messages between remote IMAP folders via `UID COPY` + `\Deleted` + `EXPUNGE`.
+pub async fn move_remote_messages_batch(
+    session: &mut TlsImapSession,
+    src_folder: &str,
+    dst_folder: &str,
+    uids: &[u32],
+) -> Result<()> {
+    if uids.is_empty() || src_folder == dst_folder {
+        return Ok(());
+    }
+    session
+        .select(src_folder)
+        .await
+        .map_err(|e| CoreError::Protocol(format!("SELECT {src_folder} 失败: {e}")))?;
+    for chunk in uids.chunks(100) {
+        let uid_set = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        session
+            .uid_copy(&uid_set, dst_folder)
+            .await
+            .map_err(|e| CoreError::Protocol(format!("UID COPY -> {dst_folder} 失败: {e}")))?;
+        let mut store_stream = session
+            .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| CoreError::Protocol(format!("UID STORE \\Deleted 失败: {e}")))?;
+        while let Some(_) = store_stream.next().await {}
+    }
     let expunge_stream = session
         .expunge()
         .await

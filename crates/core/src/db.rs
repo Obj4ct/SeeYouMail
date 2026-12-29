@@ -178,6 +178,7 @@ pub struct MessageListItem {
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
+    pub to_display: String,
     pub snippet: String,
     pub sent_at: i64,
     pub received_at: i64,
@@ -761,7 +762,7 @@ pub fn query_messages(
                     m.subject, m.from_name, m.from_addr, m.snippet, m.sent_at, MAX(m.received_at) AS max_rx,
                     MIN(m.is_read) AS all_read, MAX(m.is_starred) AS any_star, MAX(m.is_set_aside) AS any_aside,
                     m.set_aside_note, MAX(m.has_attachments) AS any_att, MAX(m.body_synced) AS any_body,
-                    m.otp_code
+                    m.otp_code, m.to_json
              FROM messages m
              JOIN folders f ON m.folder_id = f.id
              {where_sql}
@@ -775,7 +776,7 @@ pub fn query_messages(
                     m.subject, m.from_name, m.from_addr, m.snippet, m.sent_at, m.received_at,
                     m.is_read, m.is_starred, m.is_set_aside,
                     m.set_aside_note, m.has_attachments, m.body_synced,
-                    m.otp_code
+                    m.otp_code, m.to_json
              FROM messages m
              JOIN folders f ON m.folder_id = f.id
              {where_sql}
@@ -809,7 +810,7 @@ pub fn search_messages(conn: &Connection, query: &str, limit: i64) -> Result<Vec
             "SELECT m.id, m.account_id, m.folder_id, m.thread_key, 1 AS thread_count,
                     m.subject, m.from_name, m.from_addr, m.snippet, m.sent_at, m.received_at,
                     m.is_read, m.is_starred, m.is_set_aside, m.set_aside_note,
-                    m.has_attachments, m.body_synced, m.otp_code
+                    m.has_attachments, m.body_synced, m.otp_code, m.to_json
              FROM messages_fts
              JOIN messages m ON m.rowid = messages_fts.rowid
              WHERE messages_fts MATCH ?1
@@ -829,7 +830,7 @@ pub fn search_messages(conn: &Connection, query: &str, limit: i64) -> Result<Vec
         "SELECT m.id, m.account_id, m.folder_id, m.thread_key, 1 AS thread_count,
                 m.subject, m.from_name, m.from_addr, m.snippet, m.sent_at, m.received_at,
                 m.is_read, m.is_starred, m.is_set_aside, m.set_aside_note,
-                m.has_attachments, m.body_synced, m.otp_code
+                m.has_attachments, m.body_synced, m.otp_code, m.to_json
          FROM messages m
          WHERE m.subject LIKE ?1 OR m.from_name LIKE ?1 OR m.from_addr LIKE ?1 OR m.snippet LIKE ?1
          ORDER BY m.received_at DESC
@@ -839,7 +840,31 @@ pub fn search_messages(conn: &Connection, query: &str, limit: i64) -> Result<Vec
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
+fn format_to_display(to_json: &str) -> String {
+    if let Ok(addrs) = serde_json::from_str::<Vec<crate::mime::MailAddress>>(to_json) {
+        let parts: Vec<String> = addrs
+            .into_iter()
+            .filter_map(|a| {
+                let name = a.name.trim();
+                let addr = a.address.trim();
+                if !name.is_empty() {
+                    Some(name.to_string())
+                } else if !addr.is_empty() {
+                    Some(addr.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(", ");
+        }
+    }
+    String::new()
+}
+
 fn map_list_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
+    let to_json: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
     Ok(MessageListItem {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -849,6 +874,7 @@ fn map_list_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
         subject: row.get(5)?,
         from_name: row.get(6)?,
         from_addr: row.get(7)?,
+        to_display: format_to_display(&to_json),
         snippet: row.get(8)?,
         sent_at: row.get(9)?,
         received_at: row.get(10)?,

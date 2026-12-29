@@ -26,6 +26,7 @@ export const AccountModal: React.FC<Props> = ({
   const [providerId, setProviderId] = useState('qq');
   const [authType, setAuthType] = useState<AuthType>('password');
   const [password, setPassword] = useState('');
+  const [passwordSpacesStripped, setPasswordSpacesStripped] = useState(false);
   const [imapHost, setImapHost] = useState('imap.qq.com');
   const [imapPort, setImapPort] = useState(993);
   const [imapTls, setImapTls] = useState<TlsMode>('tls');
@@ -53,6 +54,7 @@ export const AccountModal: React.FC<Props> = ({
       setProviderId(editingAccount.provider_id);
       setAuthType(editingAccount.auth_type);
       setPassword('');
+      setPasswordSpacesStripped(false);
       setImapHost(editingAccount.imap_host);
       setImapPort(editingAccount.imap_port);
       setImapTls(editingAccount.imap_tls);
@@ -67,6 +69,7 @@ export const AccountModal: React.FC<Props> = ({
       setEmail('');
       setDisplayName('');
       setPassword('');
+      setPasswordSpacesStripped(false);
       setSyncDays(90);
       setEnabled(true);
       setOauthClientSecret('');
@@ -118,7 +121,7 @@ export const AccountModal: React.FC<Props> = ({
         smtp_tls: smtpTls,
         proxy_mode: proxyMode,
         proxy_url: proxyMode === 'custom' ? proxyUrl : null,
-        password: authType === 'password' ? password : null,
+        password: authType === 'password' ? password.replace(/\s+/g, '') : null,
         oauth_session_id: oauthSessionId,
       });
       onToast(res.ok ? `连接成功：${res.message}` : `测试未通过：${res.message}`);
@@ -167,7 +170,7 @@ export const AccountModal: React.FC<Props> = ({
           proxy_url: proxyMode === 'custom' ? proxyUrl : null,
           sync_days: syncDays,
           enabled,
-          password: password.trim() ? password : null,
+          password: password.replace(/\s+/g, '') ? password.replace(/\s+/g, '') : null,
         });
         onToast('账号设置已更新');
       } else {
@@ -185,7 +188,7 @@ export const AccountModal: React.FC<Props> = ({
           proxy_mode: proxyMode,
           proxy_url: proxyMode === 'custom' ? proxyUrl : null,
           sync_days: syncDays,
-          password: authType === 'password' ? password : null,
+          password: authType === 'password' ? password.replace(/\s+/g, '') : null,
           oauth_session_id: oauthSessionId,
         });
         onToast('邮箱账号已安全添加到系统凭据库');
@@ -290,10 +293,28 @@ export const AccountModal: React.FC<Props> = ({
               <input
                 type="password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const cleaned = raw.replace(/\s+/g, '');
+                  if (cleaned !== raw) {
+                    setPasswordSpacesStripped(true);
+                    onToast('已自动去除授权码中的空格');
+                  }
+                  setPassword(cleaned);
+                }}
                 placeholder={isEditing ? '留空表示不修改' : '请输入 16 位授权码或邮箱密码'}
                 className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-xs outline-none focus:border-brand-500 dark:border-slate-700"
               />
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-400">
+                  提示：粘贴带空格的 16 位授权码（如 Google 应用专用密码）会自动去除空格
+                </span>
+                {passwordSpacesStripped && (
+                  <span className="shrink-0 font-medium text-emerald-600 dark:text-emerald-400">
+                    已自动去除空格
+                  </span>
+                )}
+              </div>
             </label>
           ) : (
             <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">

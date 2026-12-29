@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Paperclip, Send, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
 import { daemonCall, formatBytes, pickFiles, type PickedFile } from '../api';
@@ -16,6 +16,10 @@ interface Props {
   accounts: AccountSummary[];
   replyTo?: MessageDetail | null;
   mode?: 'new' | 'reply' | 'replyAll' | 'forward';
+  initialTo?: string[];
+  savedContacts?: SavedContact[];
+  onSaveContact?: (email: string, note: string) => void;
+  onDeleteContact?: (email: string) => void;
   syncDraftsRemote?: boolean;
   onToggleSyncDraftsRemote?: (value: boolean) => void;
   onClose: () => void;
@@ -28,6 +32,10 @@ export const ComposeModal: React.FC<Props> = ({
   accounts,
   replyTo,
   mode = 'new',
+  initialTo,
+  savedContacts: externalContacts,
+  onSaveContact: externalSaveContact,
+  onDeleteContact: externalDeleteContact,
   syncDraftsRemote = false,
   onToggleSyncDraftsRemote,
   onClose,
@@ -37,21 +45,33 @@ export const ComposeModal: React.FC<Props> = ({
   const [accountId, setAccountId] = useState('');
   const [toList, setToList] = useState<string[]>([]);
   const [ccList, setCcList] = useState<string[]>([]);
-  const [savedContacts, setSavedContacts] = useState<SavedContact[]>(() => loadSavedContacts());
+  const [localContacts, setLocalContacts] = useState<SavedContact[]>(() => loadSavedContacts());
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<PickedFile[]>([]);
   const [saveDraftRemote, setSaveDraftRemote] = useState(syncDraftsRemote);
+  const [autoSaveContacts, setAutoSaveContacts] = useState<boolean>(() => {
+    const raw = localStorage.getItem('seeyoumail.autoSaveContacts');
+    return raw === null ? true : raw === 'true';
+  });
   const [sending, setSending] = useState(false);
 
+  const savedContacts = externalContacts ?? localContacts;
+  const prevOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
-    setSavedContacts(loadSavedContacts());
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
+
+    if (!externalContacts) {
+      setLocalContacts(loadSavedContacts());
+    }
     setSaveDraftRemote(syncDraftsRemote);
     const defaultAcc = accounts.find((a) => a.enabled)?.id ?? accounts[0]?.id ?? '';
     setAccountId(replyTo?.account_id || defaultAcc);
 
-    if (replyTo && mode === 'reply') {
+    if (replyTo && (mode === 'reply' || mode === 'replyAll')) {
       setToList(replyTo.from_addr ? [replyTo.from_addr] : []);
       setCcList([]);
       setSubject(replyTo.subject.startsWith('Re:') ? replyTo.subject : `Re: ${replyTo.subject}`);
@@ -62,18 +82,30 @@ export const ComposeModal: React.FC<Props> = ({
       setSubject(replyTo.subject.startsWith('Fwd:') ? replyTo.subject : `Fwd: ${replyTo.subject}`);
       setBody(`\n\n--- 转发邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1500)}`);
     } else {
-      setToList([]);
+      setToList(initialTo && initialTo.length > 0 ? [...initialTo] : []);
       setCcList([]);
       setSubject('');
       setBody('');
     }
     setAttachments([]);
-  }, [open, replyTo, mode, accounts, syncDraftsRemote]);
+    // Only reset form state on modal open transition; never wipe user input when accounts refresh in background
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, replyTo, mode, initialTo]);
+
+  useEffect(() => {
+    if (!open || accountId || accounts.length === 0) return;
+    const defaultAcc = accounts.find((a) => a.enabled)?.id ?? accounts[0]?.id ?? '';
+    if (defaultAcc) setAccountId(defaultAcc);
+  }, [open, accountId, accounts]);
 
   const handleSaveContact = (email: string, note: string) => {
+    if (externalSaveContact) {
+      externalSaveContact(email, note);
+      return;
+    }
     const cleanEmail = email.trim();
     if (!cleanEmail) return;
-    setSavedContacts((prev) => {
+    setLocalContacts((prev) => {
       const next = prev.filter((c) => c.email.toLowerCase() !== cleanEmail.toLowerCase());
       next.unshift({ email: cleanEmail, note: note.trim(), updatedAt: Date.now() });
       saveSavedContacts(next);
@@ -82,7 +114,11 @@ export const ComposeModal: React.FC<Props> = ({
   };
 
   const handleDeleteContact = (email: string) => {
-    setSavedContacts((prev) => {
+    if (externalDeleteContact) {
+      externalDeleteContact(email);
+      return;
+    }
+    setLocalContacts((prev) => {
       const next = prev.filter((c) => c.email.toLowerCase() !== email.toLowerCase());
       saveSavedContacts(next);
       return next;
@@ -148,6 +184,16 @@ export const ComposeModal: React.FC<Props> = ({
     if (recipients.length === 0) {
       onToast('请添加至少一个收件人邮箱地址');
       return;
+    }
+    if (autoSaveContacts) {
+      const existing = new Set(savedContacts.map((c) => c.email.toLowerCase()));
+      for (const addr of [...recipients, ...ccList]) {
+        const clean = addr.trim();
+        if (clean.includes('@') && !existing.has(clean.toLowerCase())) {
+          existing.add(clean.toLowerCase());
+          handleSaveContact(clean, '');
+        }
+      }
     }
     setSending(true);
     try {
@@ -218,6 +264,7 @@ export const ComposeModal: React.FC<Props> = ({
               contacts={savedContacts}
               onSaveContact={handleSaveContact}
               onDeleteContact={handleDeleteContact}
+              autoSaveNew={autoSaveContacts}
               placeholder="输入邮箱或搜索备注，回车 / + 添加"
               onToast={onToast}
             />
@@ -230,6 +277,7 @@ export const ComposeModal: React.FC<Props> = ({
               contacts={savedContacts}
               onSaveContact={handleSaveContact}
               onDeleteContact={handleDeleteContact}
+              autoSaveNew={autoSaveContacts}
               placeholder="可选：输入邮箱或搜索备注"
               onToast={onToast}
             />
@@ -314,6 +362,22 @@ export const ComposeModal: React.FC<Props> = ({
                 className="h-3.5 w-3.5 accent-brand-600"
               />
               <span>同步到远端</span>
+            </label>
+            <label
+              className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              title="勾选后，在写邮件界面添加的新收件人会自动同步到左侧「联系人」菜单"
+            >
+              <input
+                type="checkbox"
+                checked={autoSaveContacts}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAutoSaveContacts(next);
+                  localStorage.setItem('seeyoumail.autoSaveContacts', String(next));
+                }}
+                className="h-3.5 w-3.5 accent-brand-600"
+              />
+              <span>自动保存联系人</span>
             </label>
           </div>
           <div className="flex items-center gap-2">

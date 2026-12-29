@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
+  BookUser,
   CheckCircle2,
   CheckSquare,
   Clock,
@@ -65,9 +66,15 @@ import { MessageView } from './components/MessageView';
 import { ComposeModal } from './components/ComposeModal';
 import { AccountModal } from './components/AccountModal';
 import { SettingsModal } from './components/SettingsModal';
+import { ContactsView } from './components/ContactsView';
+import {
+  loadSavedContacts,
+  saveSavedContacts,
+  type SavedContact,
+} from './components/RecipientInput';
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './components/ContextMenu';
 
-type NavScope = 'unified_inbox' | 'set_aside' | 'starred' | 'sent' | 'drafts' | 'trash' | 'folder';
+type NavScope = 'unified_inbox' | 'set_aside' | 'starred' | 'sent' | 'drafts' | 'trash' | 'contacts' | 'folder';
 
 type ToastKind = 'success' | 'error' | 'warning' | 'info';
 interface ToastItem {
@@ -137,6 +144,44 @@ export default function App() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeReplyTo, setComposeReplyTo] = useState<MessageDetail | null>(null);
   const [composeMode, setComposeMode] = useState<'new' | 'reply' | 'replyAll' | 'forward'>('new');
+  const [composeInitialTo, setComposeInitialTo] = useState<string[]>([]);
+  const [savedContacts, setSavedContacts] = useState<SavedContact[]>(() => loadSavedContacts());
+
+  const handleSaveContact = useCallback(
+    (email: string, note: string, originalEmail?: string) => {
+      const cleanEmail = email.replace(/\s+/g, '').trim();
+      if (!cleanEmail) return;
+      const lowerNew = cleanEmail.toLowerCase();
+      const lowerOld = originalEmail?.trim().toLowerCase();
+      setSavedContacts((prev) => {
+        const next = prev.filter((c) => {
+          const lower = c.email.toLowerCase();
+          return lower !== lowerNew && (!lowerOld || lower !== lowerOld);
+        });
+        next.unshift({ email: cleanEmail, note: note.trim(), updatedAt: Date.now() });
+        saveSavedContacts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleDeleteContacts = useCallback((emails: string[]) => {
+    if (emails.length === 0) return;
+    const removeSet = new Set(emails.map((e) => e.toLowerCase()));
+    setSavedContacts((prev) => {
+      const next = prev.filter((c) => !removeSet.has(c.email.toLowerCase()));
+      saveSavedContacts(next);
+      return next;
+    });
+  }, []);
+
+  const handleComposeTo = useCallback((emails: string[]) => {
+    setComposeMode('new');
+    setComposeReplyTo(null);
+    setComposeInitialTo(emails);
+    setComposeOpen(true);
+  }, []);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountSummary | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -144,6 +189,7 @@ export default function App() {
   const [trashSelectMode, setTrashSelectMode] = useState(false);
   const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(new Set());
   const lastAutoReadIdRef = useRef<string | null>(null);
+  const [readRetryTick, setReadRetryTick] = useState(0);
   const [trashDeleteDialog, setTrashDeleteDialog] = useState<{
     ids: string[];
     label: string;
@@ -204,6 +250,10 @@ export default function App() {
   }, [autoMarkReadSecs]);
 
   const effectiveGrouping = groupByCorrespondent && !trashSelectMode;
+  const isSentView =
+    scope === 'sent' ||
+    (scope === 'folder' &&
+      folders.find((f) => f.id === activeFolderId)?.role === 'sent');
 
   const { displayedMessages, correspondentGroupIds, correspondentUnreadCounts } = useMemo(() => {
     const groupMap = new Map<string, string[]>();
@@ -218,7 +268,13 @@ export default function App() {
     const items: MessageListItem[] = [];
     const keyToIndex = new Map<string, number>();
     for (const msg of messages) {
-      const addrKey = (msg.from_addr || msg.from_name || '').toLowerCase().trim();
+      const addrKey = (
+        isSentView
+          ? msg.to_display || msg.from_addr || msg.from_name || ''
+          : msg.from_addr || msg.from_name || ''
+      )
+        .toLowerCase()
+        .trim();
       const groupKey = `${msg.account_id}::${addrKey}`;
       const existingIdx = keyToIndex.get(groupKey);
       if (existingIdx === undefined) {
@@ -245,7 +301,7 @@ export default function App() {
       correspondentGroupIds: groupMap,
       correspondentUnreadCounts: unreadMap,
     };
-  }, [messages, effectiveGrouping]);
+  }, [messages, effectiveGrouping, isSentView]);
 
   // Theme application
   useEffect(() => {
@@ -286,7 +342,7 @@ export default function App() {
     setCounts(cnt);
     setDrafts(drf);
 
-    if (scope === 'drafts') {
+    if (scope === 'drafts' || scope === 'contacts') {
       setMessages([]);
       return;
     }
@@ -331,6 +387,8 @@ export default function App() {
 
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const displayedMessagesRef = useRef(displayedMessages);
+  displayedMessagesRef.current = displayedMessages;
   const correspondentGroupIdsRef = useRef(correspondentGroupIds);
   correspondentGroupIdsRef.current = correspondentGroupIds;
 
@@ -380,25 +438,63 @@ export default function App() {
     }
   }, [selectedId]);
 
-  // Auto mark the currently selected unread email as read after configured delay
+  // Auto mark the currently selected unread email (or merged group / thread) as read after configured delay.
+  // If the user explicitly clicked "Mark as unread" while on this email, keep it unread
+  // until they click the email again (readRetryTick increments) or switch away and back.
   useEffect(() => {
     if (!selectedId || autoMarkReadSecs < 0) return;
     if (lastAutoReadIdRef.current === selectedId) return;
-    const item = messagesRef.current.find((m) => m.id === selectedId);
-    if (!item || item.is_read) return;
+    const displayItem =
+      displayedMessagesRef.current.find((m) => m.id === selectedId) ??
+      messagesRef.current.find((m) => m.id === selectedId);
+    if (!displayItem || displayItem.is_read) return;
 
+    const targetSelectedId = selectedId;
     const timer = window.setTimeout(async () => {
-      if (lastAutoReadIdRef.current === selectedId) return;
-      lastAutoReadIdRef.current = selectedId;
+      if (lastAutoReadIdRef.current === targetSelectedId) return;
+      lastAutoReadIdRef.current = targetSelectedId;
+
+      const groupIds = effectiveGrouping
+        ? correspondentGroupIdsRef.current.get(targetSelectedId)
+        : undefined;
+      const seedIds = new Set<string>(
+        groupIds && groupIds.length > 0 ? groupIds : [targetSelectedId]
+      );
+      const unreadSeedItems = messagesRef.current.filter(
+        (m) => seedIds.has(m.id) && !m.is_read
+      );
+      const idSet = new Set<string>(unreadSeedItems.map((m) => m.id));
+      if (idSet.size === 0) {
+        idSet.add(targetSelectedId);
+      }
+      if (threaded) {
+        const threadKeys = new Set<string>();
+        for (const item of unreadSeedItems) {
+          if (item.thread_count > 1 && item.thread_key) {
+            threadKeys.add(item.thread_key);
+          }
+        }
+        if (threadKeys.size > 0) {
+          const lists = await Promise.all(
+            Array.from(threadKeys).map((k) => getThreadMessages(k).catch(() => []))
+          );
+          for (const list of lists) {
+            for (const d of list) {
+              if (!d.is_read) idSet.add(d.id);
+            }
+          }
+        }
+      }
+      const allIds = Array.from(idSet);
       setMessages((prev) =>
-        prev.map((m) => (m.id === selectedId ? { ...m, is_read: true } : m))
+        prev.map((m) => (idSet.has(m.id) ? { ...m, is_read: true } : m))
       );
       setThreadDetails((prev) =>
-        prev.map((m) => (m.id === selectedId ? { ...m, is_read: true } : m))
+        prev.map((m) => (idSet.has(m.id) ? { ...m, is_read: true } : m))
       );
       try {
         await daemonCall('message.mark_read', {
-          message_ids: [selectedId],
+          message_ids: allIds,
           value: true,
         });
         refreshRef.current();
@@ -408,7 +504,7 @@ export default function App() {
     }, autoMarkReadSecs * 1000);
 
     return () => window.clearTimeout(timer);
-  }, [selectedId, autoMarkReadSecs]);
+  }, [selectedId, autoMarkReadSecs, readRetryTick, effectiveGrouping, threaded]);
 
   // Subscribe to daemon real-time events (single subscription with live refreshRef)
   useEffect(() => {
@@ -739,8 +835,18 @@ export default function App() {
         message_ids: ids,
         value: isRead,
       });
-      if (!isRead && selectedId && ids.includes(selectedId)) {
-        lastAutoReadIdRef.current = selectedId;
+      if (!isRead && selectedId) {
+        const currentGroup = effectiveGrouping
+          ? correspondentGroupIdsRef.current.get(selectedId)
+          : undefined;
+        const currentSet = new Set<string>([
+          selectedId,
+          ...(currentGroup ?? []),
+          ...threadDetails.map((d) => d.id),
+        ]);
+        if (ids.some((id) => currentSet.has(id))) {
+          lastAutoReadIdRef.current = selectedId;
+        }
       }
       const idSet = new Set(ids);
       setMessages((prev) =>
@@ -778,7 +884,14 @@ export default function App() {
       {
         label: '打开阅读',
         icon: <MailOpen className="h-3.5 w-3.5" />,
-        onClick: () => setSelectedId(msg.id),
+        onClick: () => {
+          if (msg.id === selectedId && lastAutoReadIdRef.current === msg.id) {
+            lastAutoReadIdRef.current = null;
+            setReadRetryTick((t) => t + 1);
+          } else {
+            setSelectedId(msg.id);
+          }
+        },
       },
       {
         label: isGroup
@@ -952,11 +1065,26 @@ export default function App() {
     }
   };
 
+  const folderSyncAtRef = useRef<Map<string, number>>(new Map());
+  const syncFolderOnDemand = useCallback((folderId: string, force = false) => {
+    const now = Date.now();
+    const last = folderSyncAtRef.current.get(folderId) ?? 0;
+    if (!force && now - last < 15_000) return;
+    folderSyncAtRef.current.set(folderId, now);
+    daemonCall('sync.trigger', { folder_id: folderId }).catch(() => {});
+  }, []);
+
   const triggerSync = async () => {
     setSyncing(true);
     try {
-      await daemonCall('sync.trigger', {});
-      showToast('正在后台同步全部账号…');
+      if (scope === 'folder' && activeFolderId) {
+        folderSyncAtRef.current.set(activeFolderId, Date.now());
+        await daemonCall('sync.trigger', { folder_id: activeFolderId });
+        showToast('正在同步当前远端目录…');
+      } else {
+        await daemonCall('sync.trigger', {});
+        showToast('正在后台同步全部账号…');
+      }
     } catch (e) {
       showToast(`同步失败：${String(e)}`);
     } finally {
@@ -1089,6 +1217,7 @@ export default function App() {
             onClick={() => {
               setComposeMode('new');
               setComposeReplyTo(null);
+              setComposeInitialTo([]);
               setComposeOpen(true);
             }}
             title="写邮件 (C)"
@@ -1166,6 +1295,21 @@ export default function App() {
             onClick={() => {
               setScope('trash');
               setActiveFolderId(null);
+              for (const f of folders) {
+                if (f.role === 'trash' && f.remote_name !== 'Trash') {
+                  syncFolderOnDemand(f.id);
+                }
+              }
+            }}
+          />
+          <NavItem
+            active={scope === 'contacts'}
+            icon={<BookUser className="h-4 w-4" />}
+            label="联系人"
+            collapsed={sidebarCollapsed}
+            onClick={() => {
+              setScope('contacts');
+              setActiveFolderId(null);
             }}
           />
 
@@ -1228,6 +1372,7 @@ export default function App() {
                     onClick={() => {
                       setScope('folder');
                       setActiveFolderId(f.id);
+                      syncFolderOnDemand(f.id);
                     }}
                     className={`flex w-full items-center justify-between whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] transition ${
                       scope === 'folder' && activeFolderId === f.id
@@ -1281,6 +1426,19 @@ export default function App() {
       </aside>
       </div>
 
+      {/* 2 & 3. Contacts View OR Message List + Reading Pane */}
+      {scope === 'contacts' ? (
+        <main className="canvas-panel relative z-10 min-w-0 flex-1 overflow-hidden rounded-2xl">
+          <ContactsView
+            contacts={savedContacts}
+            onSaveContact={handleSaveContact}
+            onDeleteContacts={handleDeleteContacts}
+            onComposeTo={handleComposeTo}
+            onToast={showToast}
+          />
+        </main>
+      ) : (
+      <>
       {/* 2. Middle Solid Canvas Message List (Pure White / Pure Dark) */}
       <section className="canvas-panel relative z-10 flex w-[348px] shrink-0 flex-col overflow-hidden rounded-2xl">
         <div className="space-y-2 border-b border-slate-200/70 px-3.5 py-3 dark:border-white/[0.06]">
@@ -1538,7 +1696,12 @@ export default function App() {
                       if (trashSelectMode) {
                         toggleTrashSelect(msg.id);
                       } else {
-                        setSelectedId(msg.id);
+                        if (msg.id === selectedId && lastAutoReadIdRef.current === msg.id) {
+                          lastAutoReadIdRef.current = null;
+                          setReadRetryTick((t) => t + 1);
+                        } else {
+                          setSelectedId(msg.id);
+                        }
                       }
                     }}
                     onContextMenu={(e) => handleRowContextMenu(e, msg)}
@@ -1575,9 +1738,19 @@ export default function App() {
                       <div className="relative shrink-0">
                         <div
                           className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-semibold text-white shadow-sm"
-                          style={{ backgroundColor: avatarColor(msg.from_addr || msg.from_name) }}
+                          style={{
+                            backgroundColor: avatarColor(
+                              isSentView
+                                ? msg.to_display || msg.from_addr || msg.from_name
+                                : msg.from_addr || msg.from_name
+                            ),
+                          }}
                         >
-                          {(msg.from_name || msg.from_addr || '?')[0].toUpperCase()}
+                          {(
+                            (isSentView
+                              ? msg.to_display || msg.from_name || msg.from_addr
+                              : msg.from_name || msg.from_addr) || '?'
+                          )[0].toUpperCase()}
                         </div>
                         {!msg.is_read && (
                           <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:bg-blue-400 dark:ring-[#121214]" />
@@ -1618,7 +1791,9 @@ export default function App() {
                               : 'font-medium text-slate-700 dark:text-slate-200'
                           }`}
                         >
-                          {msg.from_name || msg.from_addr}
+                          {isSentView
+                            ? `收件人：${msg.to_display || msg.from_name || msg.from_addr}`
+                            : msg.from_name || msg.from_addr}
                         </span>
                         {msg.thread_count > 1 && (
                           <span className="rounded bg-slate-200/80 px-1 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
@@ -1744,12 +1919,15 @@ export default function App() {
           onReply={(msg, mode) => {
             setComposeMode(mode);
             setComposeReplyTo(msg);
+            setComposeInitialTo([]);
             setComposeOpen(true);
           }}
           onRefresh={refreshMetaAndList}
           onToast={showToast}
         />
       </main>
+      </>
+      )}
       </div>
 
       {/* Modals */}
@@ -1758,6 +1936,10 @@ export default function App() {
         accounts={accounts}
         replyTo={composeReplyTo}
         mode={composeMode}
+        initialTo={composeInitialTo}
+        savedContacts={savedContacts}
+        onSaveContact={(email, note) => handleSaveContact(email, note)}
+        onDeleteContact={(email) => handleDeleteContacts([email])}
         syncDraftsRemote={config?.sync_drafts_remote ?? false}
         onToggleSyncDraftsRemote={updateSyncDraftsRemote}
         onClose={() => setComposeOpen(false)}
