@@ -620,48 +620,60 @@ async fn dispatch_rpc(
                 let bg_state = Arc::clone(state);
                 let add_seen = p.value;
                 tokio::spawn(async move {
-                    for (_acc_id, (acc, secret_ref, folders_map)) in by_account {
-                        if let Ok(secret) =
-                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
-                        {
-                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
-                            match imap::connect_and_login(
-                                &acc.imap_host,
-                                acc.imap_port,
-                                acc.imap_tls,
-                                acc.proxy_mode,
-                                acc.proxy_url.as_deref(),
-                                &acc.provider_id,
-                                &acc.email,
-                                &auth,
-                            )
-                            .await
-                            {
-                                Ok(mut session) => {
-                                    for (folder_remote, uids) in folders_map {
-                                        if let Err(e) = imap::update_remote_flags_batch(
-                                            &mut session,
-                                            &folder_remote,
-                                            &uids,
-                                            "\\Seen",
-                                            add_seen,
-                                        )
-                                        .await
-                                        {
-                                            tracing::warn!(
-                                                "Remote IMAP \\Seen sync failed for {} ({} uids): {e}",
-                                                folder_remote,
-                                                uids.len()
-                                            );
-                                        }
-                                    }
-                                    let _ = session.logout().await;
+                    for (acc_id, (acc, secret_ref, folders_map)) in by_account {
+                        let secret = match crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await {
+                            Ok(s) => s,
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                for (folder_remote, uids) in folders_map {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_seen", &folder_remote, None, &uids, add_seen);
                                 }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Remote IMAP connect failed for \\Seen sync ({}): {e}",
-                                        acc.email
-                                    );
+                                continue;
+                            }
+                        };
+                        let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                        match imap::connect_and_login(
+                            &acc.imap_host,
+                            acc.imap_port,
+                            acc.imap_tls,
+                            acc.proxy_mode,
+                            acc.proxy_url.as_deref(),
+                            &acc.provider_id,
+                            &acc.email,
+                            &auth,
+                        )
+                        .await
+                        {
+                            Ok(mut session) => {
+                                for (folder_remote, uids) in folders_map {
+                                    if let Err(e) = imap::update_remote_flags_batch(
+                                        &mut session,
+                                        &folder_remote,
+                                        &uids,
+                                        "\\Seen",
+                                        add_seen,
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            "Remote IMAP \\Seen sync failed for {} ({} uids), queued for retry: {e}",
+                                            folder_remote,
+                                            uids.len()
+                                        );
+                                        let conn = bg_state.db.lock().unwrap();
+                                        let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_seen", &folder_remote, None, &uids, add_seen);
+                                    }
+                                }
+                                let _ = session.logout().await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Remote IMAP connect failed for \\Seen sync ({}), queued for retry: {e}",
+                                    acc.email
+                                );
+                                let conn = bg_state.db.lock().unwrap();
+                                for (folder_remote, uids) in folders_map {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_seen", &folder_remote, None, &uids, add_seen);
                                 }
                             }
                         }
@@ -716,23 +728,31 @@ async fn dispatch_rpc(
                 let bg_state = Arc::clone(state);
                 let add_flag = p.value;
                 tokio::spawn(async move {
-                    for (_acc_id, (acc, secret_ref, folders_map)) in by_account {
-                        if let Ok(secret) =
-                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                    for (acc_id, (acc, secret_ref, folders_map)) in by_account {
+                        let secret = match crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await {
+                            Ok(s) => s,
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                for (folder_remote, uids) in folders_map {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_starred", &folder_remote, None, &uids, add_flag);
+                                }
+                                continue;
+                            }
+                        };
+                        let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                        match imap::connect_and_login(
+                            &acc.imap_host,
+                            acc.imap_port,
+                            acc.imap_tls,
+                            acc.proxy_mode,
+                            acc.proxy_url.as_deref(),
+                            &acc.provider_id,
+                            &acc.email,
+                            &auth,
+                        )
+                        .await
                         {
-                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
-                            if let Ok(mut session) = imap::connect_and_login(
-                                &acc.imap_host,
-                                acc.imap_port,
-                                acc.imap_tls,
-                                acc.proxy_mode,
-                                acc.proxy_url.as_deref(),
-                                &acc.provider_id,
-                                &acc.email,
-                                &auth,
-                            )
-                            .await
-                            {
+                            Ok(mut session) => {
                                 for (folder_remote, uids) in folders_map {
                                     if let Err(e) = imap::update_remote_flags_batch(
                                         &mut session,
@@ -744,12 +764,20 @@ async fn dispatch_rpc(
                                     .await
                                     {
                                         tracing::warn!(
-                                            "Remote IMAP \\Flagged sync failed for {}: {e}",
+                                            "Remote IMAP \\Flagged sync failed for {}, queued for retry: {e}",
                                             folder_remote
                                         );
+                                        let conn = bg_state.db.lock().unwrap();
+                                        let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_starred", &folder_remote, None, &uids, add_flag);
                                     }
                                 }
                                 let _ = session.logout().await;
+                            }
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                for (folder_remote, uids) in folders_map {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "flag_starred", &folder_remote, None, &uids, add_flag);
+                                }
                             }
                         }
                     }
@@ -948,29 +976,45 @@ async fn dispatch_rpc(
             if !trash_move_batches.is_empty() {
                 let bg_state = Arc::clone(state);
                 tokio::spawn(async move {
-                    for (_acc_id, (acc, secret_ref, pairs)) in trash_move_batches {
-                        if let Ok(secret) =
-                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                    for (acc_id, (acc, secret_ref, pairs)) in trash_move_batches {
+                        let secret = match crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await {
+                            Ok(s) => s,
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                for ((src, dst), uids) in pairs {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "move_trash", &src, Some(&dst), &uids, false);
+                                }
+                                continue;
+                            }
+                        };
+                        let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                        match imap::connect_and_login(
+                            &acc.imap_host,
+                            acc.imap_port,
+                            acc.imap_tls,
+                            acc.proxy_mode,
+                            acc.proxy_url.as_deref(),
+                            &acc.provider_id,
+                            &acc.email,
+                            &auth,
+                        )
+                        .await
                         {
-                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
-                            if let Ok(mut session) = imap::connect_and_login(
-                                &acc.imap_host,
-                                acc.imap_port,
-                                acc.imap_tls,
-                                acc.proxy_mode,
-                                acc.proxy_url.as_deref(),
-                                &acc.provider_id,
-                                &acc.email,
-                                &auth,
-                            )
-                            .await
-                            {
+                            Ok(mut session) => {
                                 for ((src, dst), uids) in pairs {
                                     if let Err(e) = imap::move_remote_messages_batch(&mut session, &src, &dst, &uids).await {
-                                        tracing::warn!("Remote IMAP move-to-trash {src} -> {dst} failed: {e}");
+                                        tracing::warn!("Remote IMAP move-to-trash {src} -> {dst} failed, queued for retry: {e}");
+                                        let conn = bg_state.db.lock().unwrap();
+                                        let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "move_trash", &src, Some(&dst), &uids, false);
                                     }
                                 }
                                 let _ = session.logout().await;
+                            }
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                for ((src, dst), uids) in pairs {
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc_id, "move_trash", &src, Some(&dst), &uids, false);
+                                }
                             }
                         }
                     }
@@ -980,26 +1024,38 @@ async fn dispatch_rpc(
                 let bg_state = Arc::clone(state);
                 tokio::spawn(async move {
                     for (acc, secret_ref, folder_remote, uid) in remote_targets {
-                        if let Ok(secret) =
-                            crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                        let secret = match crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await {
+                            Ok(s) => s,
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_perm", &folder_remote, None, &[uid], false);
+                                continue;
+                            }
+                        };
+                        let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                        match imap::connect_and_login(
+                            &acc.imap_host,
+                            acc.imap_port,
+                            acc.imap_tls,
+                            acc.proxy_mode,
+                            acc.proxy_url.as_deref(),
+                            &acc.provider_id,
+                            &acc.email,
+                            &auth,
+                        )
+                        .await
                         {
-                            let auth = imap::auth_from_secret(acc.auth_type, &secret);
-                            if let Ok(mut session) = imap::connect_and_login(
-                                &acc.imap_host,
-                                acc.imap_port,
-                                acc.imap_tls,
-                                acc.proxy_mode,
-                                acc.proxy_url.as_deref(),
-                                &acc.provider_id,
-                                &acc.email,
-                                &auth,
-                            )
-                            .await
-                            {
+                            Ok(mut session) => {
                                 if let Err(e) = imap::delete_remote_message(&mut session, &folder_remote, uid).await {
-                                    tracing::warn!("Remote IMAP delete failed for uid={uid}: {e}");
+                                    tracing::warn!("Remote IMAP delete failed for uid={uid}, queued for retry: {e}");
+                                    let conn = bg_state.db.lock().unwrap();
+                                    let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_perm", &folder_remote, None, &[uid], false);
                                 }
                                 let _ = session.logout().await;
+                            }
+                            Err(_) => {
+                                let conn = bg_state.db.lock().unwrap();
+                                let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_perm", &folder_remote, None, &[uid], false);
                             }
                         }
                     }
@@ -1059,17 +1115,30 @@ async fn dispatch_rpc(
             drop(conn);
             state.notify_db_changed(&["drafts"], Some(p.account_id.clone()));
 
-            // Optionally mirror saved draft to remote IMAP Drafts folder
+            // Optionally mirror saved draft to remote IMAP Drafts folder (replacing any previous remote copy)
             if p.sync_remote
                 .unwrap_or_else(|| state.config.lock().unwrap().sync_drafts_remote)
             {
-                let maybe_acc = {
+                let (maybe_acc, prev_remote) = {
                     let conn = state.db.lock().unwrap();
-                    db::get_account(&conn, &p.account_id).ok().flatten()
+                    let acc_pair = db::get_account(&conn, &p.account_id).ok().flatten();
+                    let prev: Option<(u32, String)> = conn
+                        .query_row(
+                            "SELECT remote_draft_uid, remote_draft_folder FROM drafts WHERE id = ?1",
+                            params![draft_id],
+                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .ok()
+                        .and_then(|(u, f)| match (u, f) {
+                            (Some(uid), Some(folder)) if uid > 0 => Some((uid as u32, folder)),
+                            _ => None,
+                        });
+                    (acc_pair, prev)
                 };
                 if let Some((acc, secret_ref)) = maybe_acc {
                     if acc.enabled {
                         let bg_state = Arc::clone(state);
+                        let bg_draft_id = draft_id.clone();
                         let draft_to = p.to.clone();
                         let draft_cc = p.cc.clone();
                         let draft_bcc = p.bcc.clone();
@@ -1093,7 +1162,9 @@ async fn dispatch_rpc(
                                 draft_refs.as_deref(),
                                 &draft_atts,
                             ) {
-                                if let Ok(Some(secret)) = bg_state.creds.get_secret(&secret_ref) {
+                                if let Ok(secret) =
+                                    crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await
+                                {
                                     let auth = imap::auth_from_secret(acc.auth_type, &secret);
                                     if let Ok(mut session) = imap::connect_and_login(
                                         &acc.imap_host,
@@ -1107,6 +1178,14 @@ async fn dispatch_rpc(
                                     )
                                     .await
                                     {
+                                        // Delete previous remote draft copy before appending updated one
+                                        if let Some((old_uid, old_folder)) = prev_remote {
+                                            if let Err(e) = imap::delete_remote_message(&mut session, &old_folder, old_uid).await {
+                                                tracing::warn!("Failed to replace old remote draft uid={old_uid}, queued: {e}");
+                                                let conn = bg_state.db.lock().unwrap();
+                                                let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_draft", &old_folder, None, &[old_uid], false);
+                                            }
+                                        }
                                         let draft_folder = imap::discover_folders(&mut session)
                                             .await
                                             .ok()
@@ -1116,8 +1195,18 @@ async fn dispatch_rpc(
                                                     .map(|f| f.remote_name)
                                             })
                                             .unwrap_or_else(|| "Drafts".to_string());
-                                        if let Err(e) = imap::append_draft_message(&mut session, &draft_folder, &raw).await {
-                                            tracing::warn!("Remote draft sync failed: {e}");
+                                        match imap::append_draft_message(&mut session, &draft_folder, &raw).await {
+                                            Ok(Some(new_uid)) => {
+                                                let conn = bg_state.db.lock().unwrap();
+                                                let _ = conn.execute(
+                                                    "UPDATE drafts SET remote_draft_uid = ?1, remote_draft_folder = ?2 WHERE id = ?3",
+                                                    params![new_uid as i64, draft_folder, bg_draft_id],
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                tracing::warn!("Remote draft sync failed: {e}");
+                                            }
                                         }
                                         let _ = session.logout().await;
                                     }
@@ -1132,9 +1221,63 @@ async fn dispatch_rpc(
         }
         methods::DRAFT_DELETE => {
             let p: DraftDeleteParams = parse_params(params)?;
-            {
+            let remote_draft: Option<(AccountSummary, String, String, u32)> = {
                 let conn = state.db.lock().unwrap();
+                let info: Option<(String, Option<i64>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT account_id, remote_draft_uid, remote_draft_folder FROM drafts WHERE id = ?1",
+                        params![p.draft_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
                 let _ = conn.execute("DELETE FROM drafts WHERE id = ?1", params![p.draft_id]);
+                info.and_then(|(acc_id, uid, folder)| match (uid, folder) {
+                    (Some(u), Some(f)) if u > 0 => db::get_account(&conn, &acc_id)
+                        .ok()
+                        .flatten()
+                        .filter(|(a, _)| a.enabled && a.provider_id != "demo")
+                        .map(|(a, sref)| (a, sref, f, u as u32)),
+                    _ => None,
+                })
+            };
+            if let Some((acc, secret_ref, draft_folder, draft_uid)) = remote_draft {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    let secret = match crate::sync_engine::resolve_secret_or_refresh(&bg_state, &acc, &secret_ref).await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let conn = bg_state.db.lock().unwrap();
+                            let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_draft", &draft_folder, None, &[draft_uid], false);
+                            return;
+                        }
+                    };
+                    let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                    match imap::connect_and_login(
+                        &acc.imap_host,
+                        acc.imap_port,
+                        acc.imap_tls,
+                        acc.proxy_mode,
+                        acc.proxy_url.as_deref(),
+                        &acc.provider_id,
+                        &acc.email,
+                        &auth,
+                    )
+                    .await
+                    {
+                        Ok(mut session) => {
+                            if let Err(e) = imap::delete_remote_message(&mut session, &draft_folder, draft_uid).await {
+                                tracing::warn!("Remote draft delete failed for uid={draft_uid}, queued: {e}");
+                                let conn = bg_state.db.lock().unwrap();
+                                let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_draft", &draft_folder, None, &[draft_uid], false);
+                            }
+                            let _ = session.logout().await;
+                        }
+                        Err(_) => {
+                            let conn = bg_state.db.lock().unwrap();
+                            let _ = db::enqueue_pending_remote_op(&conn, &acc.id, "delete_draft", &draft_folder, None, &[draft_uid], false);
+                        }
+                    }
+                });
             }
             state.notify_db_changed(&["drafts"], None);
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())

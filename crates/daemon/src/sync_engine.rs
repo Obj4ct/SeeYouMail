@@ -293,10 +293,14 @@ async fn sync_single_account(
     .await?;
 
     state.active_idle_count.fetch_add(1, Ordering::Relaxed);
+    // Replay any queued offline remote operations FIRST so local offline changes win before reconciling
+    replay_pending_remote_ops(state, &acc, &mut session).await;
+
     let folders = imap::discover_folders(&mut session).await?;
     let mut inbox_id = None;
     let mut inbox_remote = "INBOX".to_string();
     let mut sent_folder: Option<(String, String)> = None;
+    let mut extra_reconcile_folders: Vec<(String, String, bool)> = Vec::new();
 
     {
         let conn = state.db.lock().unwrap();
@@ -313,6 +317,9 @@ async fn sync_single_account(
                 inbox_remote = f.remote_name.clone();
             } else if f.role.as_deref() == Some("sent") && sent_folder.is_none() {
                 sent_folder = Some((fid, f.remote_name.clone()));
+            } else if matches!(f.role.as_deref(), Some("trash") | Some("drafts") | Some("junk")) {
+                let force_read = f.role.as_deref() == Some("drafts");
+                extra_reconcile_folders.push((fid, f.remote_name.clone(), force_read));
             }
         }
     }
@@ -432,7 +439,11 @@ async fn sync_single_account(
                 params![max_uid as i64, fid],
             );
         }
-        state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
+        let (reconciled_del, reconciled_upd) =
+            reconcile_local_folder(state, &mut session, &fid, &inbox_remote, false).await;
+        if synced_count > 0 || reconciled_del > 0 || reconciled_upd > 0 {
+            state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
+        }
     }
 
     // Also sync remote Sent folder so 「已发送」 stays up to date (never triggers unread/toast)
@@ -491,9 +502,20 @@ async fn sync_single_account(
                     params![sent_max_uid as i64, sfid],
                 );
             }
-            if sent_added > 0 {
+            let (s_del, s_upd) =
+                reconcile_local_folder(state, &mut session, &sfid, &sremote, true).await;
+            if sent_added > 0 || s_del > 0 || s_upd > 0 {
                 state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
             }
+        }
+    }
+
+    // Reconcile Trash / Drafts / Junk folders so remote deletions and flag changes stay aligned automatically
+    for (efid, eremote, force_read) in extra_reconcile_folders {
+        let (e_del, e_upd) =
+            reconcile_local_folder(state, &mut session, &efid, &eremote, force_read).await;
+        if e_del > 0 || e_upd > 0 {
+            state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
         }
     }
 
@@ -501,6 +523,182 @@ async fn sync_single_account(
     state.active_idle_count.fetch_sub(1, Ordering::Relaxed);
     emit_sync_progress(state, &acc.id, None, "idle", synced_count, synced_count, None);
     Ok(synced_count)
+}
+
+/// Replay persisted offline remote operations (`\Seen`, `\Flagged`, move-to-trash, permanent delete, draft delete).
+async fn replay_pending_remote_ops(
+    state: &Arc<DaemonState>,
+    acc: &AccountSummary,
+    session: &mut imap::TlsImapSession,
+) {
+    let ops = {
+        let conn = state.db.lock().unwrap();
+        db::list_pending_remote_ops(&conn, &acc.id).unwrap_or_default()
+    };
+    if ops.is_empty() {
+        return;
+    }
+
+    for op in ops {
+        let res = match op.op_type.as_str() {
+            "flag_seen" => {
+                imap::update_remote_flags_batch(session, &op.folder_name, &op.uids, "\\Seen", op.bool_val)
+                    .await
+            }
+            "flag_starred" => {
+                imap::update_remote_flags_batch(session, &op.folder_name, &op.uids, "\\Flagged", op.bool_val)
+                    .await
+            }
+            "move_trash" => {
+                if let Some(dst) = op.target_folder.as_deref() {
+                    imap::move_remote_messages_batch(session, &op.folder_name, dst, &op.uids).await
+                } else {
+                    Ok(())
+                }
+            }
+            "delete_perm" | "delete_draft" => {
+                let mut err = Ok(());
+                for uid in &op.uids {
+                    if let Err(e) = imap::delete_remote_message(session, &op.folder_name, *uid).await {
+                        err = Err(e);
+                        break;
+                    }
+                }
+                err
+            }
+            _ => Ok(()),
+        };
+
+        let conn = state.db.lock().unwrap();
+        match res {
+            Ok(()) => {
+                let _ = db::delete_pending_remote_op(&conn, op.id);
+                tracing::info!("Replayed offline remote op id={} type={} ({})", op.id, op.op_type, acc.email);
+            }
+            Err(e) => {
+                if op.attempts >= 8 {
+                    tracing::warn!(
+                        "Dropping offline remote op id={} type={} after {} attempts: {e}",
+                        op.id,
+                        op.op_type,
+                        op.attempts
+                    );
+                    let _ = db::delete_pending_remote_op(&conn, op.id);
+                } else {
+                    tracing::warn!("Retry pending offline op id={} type={} failed: {e}", op.id, op.op_type);
+                    let _ = db::bump_pending_remote_op_attempt(&conn, op.id);
+                }
+            }
+        }
+    }
+}
+
+/// Reconcile a single local folder against the remote IMAP server:
+/// 1. Delete locally cached messages whose real UID no longer exists remotely (remote delete/move -> local delete).
+/// 2. Sync remote `\Seen` and `\Flagged` changes back into local SQLite.
+/// Includes a safety guard against UIDVALIDITY resets (zero overlap when both sides are non-empty).
+async fn reconcile_local_folder(
+    state: &Arc<DaemonState>,
+    session: &mut imap::TlsImapSession,
+    folder_id: &str,
+    remote_name: &str,
+    force_read: bool,
+) -> (usize, usize) {
+    let local_rows: Vec<(String, u32, bool, bool)> = {
+        let conn = state.db.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, remote_uid, is_read, is_starred
+             FROM messages
+             WHERE folder_id = ?1 AND remote_uid > 0 AND remote_uid < 2000000000",
+        ) else {
+            return (0, 0);
+        };
+        let rows = stmt
+            .query_map(params![folder_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })
+            .ok()
+            .map(|iter| iter.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default();
+        rows
+    };
+
+    if local_rows.is_empty() {
+        return (0, 0);
+    }
+
+    let local_uids: Vec<u32> = local_rows.iter().map(|r| r.1).collect();
+    let snapshot = match imap::fetch_folder_reconcile_snapshot(session, remote_name, &local_uids).await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("Folder reconcile skipped for {remote_name}: {e}");
+            return (0, 0);
+        }
+    };
+
+    // Safety guard: if remote folder is non-empty and shares zero UIDs with >= 5 local emails,
+    // UIDVALIDITY likely changed (folder rebuilt server-side). Skip blind deletion to avoid data loss.
+    let overlap_count = local_rows
+        .iter()
+        .filter(|r| snapshot.existing_uids.contains(&r.1))
+        .count();
+    if !snapshot.existing_uids.is_empty() && local_rows.len() >= 5 && overlap_count == 0 {
+        tracing::warn!(
+            "Skipping remote deletion reconcile for {remote_name}: 0 UID overlap (possible UIDVALIDITY change: {:?})",
+            snapshot.uid_validity
+        );
+        return (0, 0);
+    }
+
+    let flag_map: std::collections::HashMap<u32, (bool, bool)> = snapshot
+        .flags
+        .into_iter()
+        .map(|f| (f.uid, (f.is_read, f.is_starred)))
+        .collect();
+
+    let mut deleted = 0usize;
+    let mut updated = 0usize;
+    let conn = state.db.lock().unwrap();
+    for (id, uid, local_read, local_starred) in local_rows {
+        if !snapshot.existing_uids.contains(&uid) {
+            if conn
+                .execute("DELETE FROM messages WHERE id = ?1", params![id])
+                .is_ok()
+            {
+                deleted += 1;
+            }
+        } else if let Some(&(remote_read, remote_starred)) = flag_map.get(&uid) {
+            let desired_read = if force_read { true } else { remote_read };
+            if desired_read != local_read || remote_starred != local_starred {
+                if conn
+                    .execute(
+                        "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id = ?3",
+                        params![
+                            if desired_read { 1 } else { 0 },
+                            if remote_starred { 1 } else { 0 },
+                            id
+                        ],
+                    )
+                    .is_ok()
+                {
+                    updated += 1;
+                }
+            }
+        }
+    }
+
+    if deleted > 0 || updated > 0 {
+        tracing::info!(
+            "Reconciled folder {remote_name}: deleted={deleted}, flags_updated={updated}"
+        );
+    }
+    (deleted, updated)
 }
 
 /// On-demand sync for any single remote IMAP folder (e.g. Drafts, Spam, Trash, Starred, All Mail, custom labels).
@@ -604,9 +802,11 @@ pub async fn sync_single_folder(state: &Arc<DaemonState>, folder_id: &str) -> Re
             params![max_uid as i64, folder_id],
         );
     }
+    let (reconciled_del, reconciled_upd) =
+        reconcile_local_folder(state, &mut session, folder_id, &remote_name, force_read).await;
     let _ = session.logout().await;
 
-    if total > 0 {
+    if total > 0 || reconciled_del > 0 || reconciled_upd > 0 {
         state.notify_db_changed(&["messages", "folders"], Some(acc.id.clone()));
     }
     let done_msg = if total > 0 {

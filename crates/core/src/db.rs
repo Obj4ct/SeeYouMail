@@ -151,6 +151,21 @@ CREATE TABLE IF NOT EXISTS ui_session_state (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pending_remote_ops (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id    TEXT NOT NULL,
+    op_type       TEXT NOT NULL,
+    folder_name   TEXT NOT NULL,
+    target_folder TEXT,
+    uids_json     TEXT NOT NULL,
+    bool_val      INTEGER NOT NULL DEFAULT 0,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_remote_ops_acc
+    ON pending_remote_ops(account_id, id ASC);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     subject, from_name, from_addr, snippet, text_plain,
     content='', tokenize='trigram'
@@ -293,7 +308,91 @@ pub fn open_daemon_writer(db_path: &Path) -> Result<Connection> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    // Incremental migrations for existing databases (ignore duplicate column errors)
+    let _ = conn.execute("ALTER TABLE drafts ADD COLUMN remote_draft_uid INTEGER", []);
+    let _ = conn.execute("ALTER TABLE drafts ADD COLUMN remote_draft_folder TEXT", []);
     Ok(conn)
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRemoteOp {
+    pub id: i64,
+    pub account_id: String,
+    pub op_type: String,
+    pub folder_name: String,
+    pub target_folder: Option<String>,
+    pub uids: Vec<u32>,
+    pub bool_val: bool,
+    pub attempts: i64,
+}
+
+pub fn enqueue_pending_remote_op(
+    conn: &Connection,
+    account_id: &str,
+    op_type: &str,
+    folder_name: &str,
+    target_folder: Option<&str>,
+    uids: &[u32],
+    bool_val: bool,
+) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let uids_json = serde_json::to_string(uids).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO pending_remote_ops (account_id, op_type, folder_name, target_folder, uids_json, bool_val, attempts, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+        params![
+            account_id,
+            op_type,
+            folder_name,
+            target_folder,
+            uids_json,
+            if bool_val { 1 } else { 0 },
+            now_unix()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_pending_remote_ops(conn: &Connection, account_id: &str) -> Result<Vec<PendingRemoteOp>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, op_type, folder_name, target_folder, uids_json, bool_val, attempts
+         FROM pending_remote_ops
+         WHERE account_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            let uids_str: String = r.get(5)?;
+            let uids: Vec<u32> = serde_json::from_str(&uids_str).unwrap_or_default();
+            Ok(PendingRemoteOp {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                op_type: r.get(2)?,
+                folder_name: r.get(3)?,
+                target_folder: r.get(4)?,
+                uids,
+                bool_val: r.get::<_, i64>(6)? != 0,
+                attempts: r.get(7)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(rows)
+}
+
+pub fn delete_pending_remote_op(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM pending_remote_ops WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+pub fn bump_pending_remote_op_attempt(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE pending_remote_ops SET attempts = attempts + 1 WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
 }
 
 /// Release SQLite page cache back to OS immediately after a sync or IPC write.

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use async_imap::types::NameAttribute;
@@ -390,6 +391,84 @@ pub async fn fetch_new_messages(
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteMessageFlag {
+    pub uid: u32,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderReconcileSnapshot {
+    pub uid_validity: Option<u32>,
+    pub existing_uids: HashSet<u32>,
+    pub flags: Vec<RemoteMessageFlag>,
+}
+
+/// Reconcile a remote IMAP folder against locally cached UIDs:
+/// - returns the full remote UID existence set (for removing locally deleted/moved messages)
+/// - fetches latest `\Seen` and `\Flagged` flags ONLY for UIDs still present both locally & remotely
+pub async fn fetch_folder_reconcile_snapshot(
+    session: &mut TlsImapSession,
+    folder_name: &str,
+    local_uids: &[u32],
+) -> Result<FolderReconcileSnapshot> {
+    let mailbox = session
+        .select(folder_name)
+        .await
+        .map_err(|e| CoreError::Protocol(format!("SELECT {folder_name} 失败: {e}")))?;
+    let uid_validity = mailbox.uid_validity;
+
+    let existing_uids: HashSet<u32> = session
+        .uid_search("ALL")
+        .await
+        .map_err(|e| CoreError::Protocol(format!("UID SEARCH ALL 失败: {e}")))?
+        .into_iter()
+        .collect();
+
+    let mut target_uids: Vec<u32> = local_uids
+        .iter()
+        .copied()
+        .filter(|u| existing_uids.contains(u))
+        .collect();
+    target_uids.sort_unstable();
+    target_uids.dedup();
+
+    let mut flags = Vec::with_capacity(target_uids.len());
+    for chunk in target_uids.chunks(200) {
+        let uid_spec = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stream = session
+            .uid_fetch(uid_spec, "(UID FLAGS)")
+            .await
+            .map_err(|e| CoreError::Protocol(format!("UID FETCH FLAGS 失败: {e}")))?;
+        while let Some(item) = stream.next().await {
+            let Ok(fetch) = item else { continue };
+            let Some(uid) = fetch.uid else { continue };
+            let is_read = fetch
+                .flags()
+                .any(|f| matches!(f, async_imap::types::Flag::Seen));
+            let is_starred = fetch
+                .flags()
+                .any(|f| matches!(f, async_imap::types::Flag::Flagged));
+            flags.push(RemoteMessageFlag {
+                uid,
+                is_read,
+                is_starred,
+            });
+        }
+    }
+
+    Ok(FolderReconcileSnapshot {
+        uid_validity,
+        existing_uids,
+        flags,
+    })
+}
+
 /// Fetch a single message's full RFC 5322 raw bytes on demand (for older metadata-only messages or `.eml` export).
 pub async fn fetch_single_raw(
     session: &mut TlsImapSession,
@@ -517,17 +596,28 @@ pub async fn move_remote_messages_batch(
     Ok(())
 }
 
-/// Append a saved draft RFC 5322 message to the remote Drafts folder.
+/// Append a saved draft RFC 5322 message to the remote Drafts folder and return its new UID if discoverable.
 pub async fn append_draft_message(
     session: &mut TlsImapSession,
     drafts_folder: &str,
     raw_rfc5322: &[u8],
-) -> Result<()> {
+) -> Result<Option<u32>> {
     session
         .append(drafts_folder, Some("\\Draft \\Seen"), None, raw_rfc5322)
         .await
         .map_err(|e| CoreError::Protocol(format!("IMAP APPEND 草稿失败: {e}")))?;
-    Ok(())
+
+    // Best-effort lookup of the newly appended draft's UID so later saves/deletes can replace or remove it
+    let new_uid = if session.select(drafts_folder).await.is_ok() {
+        session
+            .uid_search("ALL")
+            .await
+            .ok()
+            .and_then(|uids| uids.into_iter().max())
+    } else {
+        None
+    };
+    Ok(new_uid)
 }
 
 /// Append a sent RFC 5322 message to the remote Sent folder (skipped automatically for Gmail/QQ/Outlook).
