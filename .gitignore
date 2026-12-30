@@ -16,22 +16,40 @@ dist/
 apps/desktop-ui/src-tauri/gen/
 apps/desktop-ui/src-tauri/binaries/
 packaging/output/
+packaging/installer/stage/
+packaging/installer/payload.zip
 *.exe
 *.msi
+*.msix
+*.appx
+*.nupkg
 *.zip
+*.7z
 *.pdb
 
-# Local runtime & test data
+# Local runtime, secrets & test data
 /data/
+**/data/
+logs/
+**/logs/
+*.log
 *.db
 *.db-wal
 *.db-shm
 secrets.dpapi
 portable.flag
-logs/
+config.local.json
+.env
+.env.*
+!.env.example
 
-# IDE & OS
+# IDE, temp & OS
 .vscode/
 .idea/
+*.tmp
+*.swp
+*.swo
 .DS_Store
 Thumbs.db
+ehthumbs.db
+desktop.ini

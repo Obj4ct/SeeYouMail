@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SeeYouMail",
+  "productName": "SeeYouMail思邮",
   "version": "1.0.0",
   "identifier": "com.seeyoumail.desktop",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "SeeYouMail · 思邮",
+        "title": "SeeYouMail思邮",
         "width": 1240,
         "height": 780,
         "minWidth": 900,

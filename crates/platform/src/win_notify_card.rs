@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -14,9 +14,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDeviceCaps, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, LOGPIXELSY, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, LOGPIXELSY,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -28,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
-    GetMessageW, LoadCursorW, LoadImageW, PostThreadMessageW, RegisterClassW,
+    GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostThreadMessageW, RegisterClassW,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TranslateMessage, DI_NORMAL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LWA_ALPHA, MSG, SPI_GETWORKAREA,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND,
@@ -365,6 +366,7 @@ struct CardState {
 struct ManagerState {
     cards: Vec<isize>,
     pending: VecDeque<MailNotification>,
+    target_work_area: Option<RECT>,
     icon_path: Option<PathBuf>,
     on_action: Arc<dyn Fn(NotifyAction) + Send + Sync>,
 }
@@ -535,7 +537,20 @@ fn hit_test(layout: &CardLayout, mode: &CardMode, x: i32, y: i32) -> HitTarget {
     }
 }
 
-fn get_work_area() -> RECT {
+fn get_cursor_monitor_work_area() -> RECT {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    return mi.rcWork;
+                }
+            }
+        }
+    }
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -549,14 +564,21 @@ fn get_work_area() -> RECT {
 }
 
 fn reposition_cards() {
-    let cards: Vec<isize> = {
+    let (cards, wa) = {
         let Some(mgr) = MANAGER.get() else {
             return;
         };
-        let guard = mgr.lock().unwrap();
-        guard.cards.clone()
+        let mut guard = mgr.lock().unwrap();
+        let wa = match guard.target_work_area {
+            Some(rect) => rect,
+            None => {
+                let rect = get_cursor_monitor_work_area();
+                guard.target_work_area = Some(rect);
+                rect
+            }
+        };
+        (guard.cards.clone(), wa)
     };
-    let wa = get_work_area();
     let states = card_states().lock().unwrap();
     let mut bottom_y = wa.bottom;
     for key in cards {
@@ -919,6 +941,9 @@ fn close_card(hwnd: HWND) {
         let mut g = mgr.lock().unwrap();
         let before = g.cards.len();
         g.cards.retain(|&h| h != key);
+        if g.cards.is_empty() && g.pending.is_empty() {
+            g.target_work_area = None;
+        }
         g.cards.len() != before
     } else {
         false
@@ -1244,6 +1269,9 @@ fn spawn_card(notif: MailNotification) {
 
     {
         let mut g = mgr.lock().unwrap();
+        if g.cards.is_empty() {
+            g.target_work_area = Some(get_cursor_monitor_work_area());
+        }
         g.cards.push(hwnd as isize);
     }
     reposition_cards();
@@ -1287,6 +1315,7 @@ impl WinCardNotifier {
             Mutex::new(ManagerState {
                 cards: Vec::new(),
                 pending: VecDeque::new(),
+                target_work_area: None,
                 icon_path,
                 on_action: Arc::new(on_action),
             })

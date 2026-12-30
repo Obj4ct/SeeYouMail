@@ -34,6 +34,12 @@ import {
   readPreviewFile,
   revealInExplorer,
 } from '../api';
+import {
+  AttachmentPreviewModal,
+  detectPreviewKind,
+  resolveEffectiveMime,
+  type PreviewState,
+} from './AttachmentPreviewModal';
 
 function escapeHtml(text: string): string {
   return text
@@ -248,17 +254,7 @@ export const MessageView: React.FC<Props> = ({
     }
   };
 
-  const [previewState, setPreviewState] = useState<{
-    filename: string;
-    mimeType: string;
-    sizeBytes: number;
-    localPath: string;
-    loading: boolean;
-    error: string | null;
-    kind: 'image' | 'pdf' | 'text' | 'unsupported';
-    objectUrl: string | null;
-    textContent: string | null;
-  } | null>(null);
+  const [previewState, setPreviewState] = useState<PreviewState | null>(null);
 
   useEffect(() => {
     return () => {
@@ -275,33 +271,6 @@ export const MessageView: React.FC<Props> = ({
       }
       return null;
     });
-  };
-
-  const detectPreviewKind = (
-    filename: string,
-    mimeType: string
-  ): 'image' | 'pdf' | 'text' | 'unsupported' => {
-    const ext = filename.split('.').pop()?.toLowerCase() ?? '';
-    const mime = mimeType.toLowerCase();
-    if (
-      mime.startsWith('image/') ||
-      ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'].includes(ext)
-    ) {
-      return 'image';
-    }
-    if (mime === 'application/pdf' || ext === 'pdf') {
-      return 'pdf';
-    }
-    if (
-      mime.startsWith('text/') ||
-      [
-        'txt', 'md', 'json', 'csv', 'xml', 'log', 'yaml', 'yml', 'ini', 'toml',
-        'html', 'htm', 'css', 'js', 'ts', 'tsx', 'jsx', 'py', 'rs', 'go', 'sql', 'sh', 'ps1',
-      ].includes(ext)
-    ) {
-      return 'text';
-    }
-    return 'unsupported';
   };
 
   const base64ToBlob = (b64: string, mime: string): Blob => {
@@ -357,14 +326,20 @@ export const MessageView: React.FC<Props> = ({
         return;
       }
       const data = await readPreviewFile(localPath);
-      const effectiveMime =
-        kind === 'pdf'
-          ? 'application/pdf'
-          : data.mime_type && data.mime_type !== 'application/octet-stream'
-            ? data.mime_type
-            : att.mime_type || 'application/octet-stream';
+      const effectiveMime = resolveEffectiveMime(
+        att.filename,
+        kind,
+        data.mime_type,
+        att.mime_type
+      );
 
-      if (kind === 'text') {
+      if (
+        kind === 'text' ||
+        kind === 'markdown' ||
+        kind === 'html' ||
+        kind === 'csv' ||
+        kind === 'json'
+      ) {
         const blob = base64ToBlob(data.base64, 'text/plain;charset=utf-8');
         const text = await blob.text();
         setPreviewState({
@@ -615,125 +590,11 @@ export const MessageView: React.FC<Props> = ({
 
       {/* Attachment Preview Modal */}
       {previewState && (
-        <div
-          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/55 p-5 backdrop-blur-sm"
-          onClick={closePreview}
-        >
-          <div
-            className="flex h-[82vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl glass-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-600/10 text-brand-600 dark:bg-brand-500/20 dark:text-blue-300">
-                  <FileText className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    {previewState.filename}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {formatBytes(previewState.sizeBytes)}
-                  </div>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {previewState.localPath && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => openLocalFile(previewState.localPath)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      外部打开
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => revealInExplorer(previewState.localPath)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      定位文件
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={closePreview}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-slate-100/60 p-4 dark:bg-slate-950/60">
-              {previewState.loading ? (
-                <div className="flex flex-col items-center gap-2 text-xs text-slate-500">
-                  <RefreshCw className="h-5 w-5 animate-spin text-brand-600" />
-                  <span>正在加载附件预览…</span>
-                </div>
-              ) : previewState.error ? (
-                <div className="max-w-md space-y-3 text-center">
-                  <div className="text-xs font-medium text-rose-600 dark:text-rose-400">
-                    无法预览：{previewState.error}
-                  </div>
-                  {previewState.localPath && (
-                    <button
-                      type="button"
-                      onClick={() => openLocalFile(previewState.localPath)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand-700"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      使用系统默认程序打开
-                    </button>
-                  )}
-                </div>
-              ) : previewState.kind === 'image' && previewState.objectUrl ? (
-                <img
-                  src={previewState.objectUrl}
-                  alt={previewState.filename}
-                  className="max-h-full max-w-full rounded-lg object-contain shadow-sm"
-                />
-              ) : previewState.kind === 'pdf' && previewState.objectUrl ? (
-                <iframe
-                  src={previewState.objectUrl}
-                  title={previewState.filename}
-                  className="h-full w-full rounded-lg border border-slate-200 bg-white dark:border-slate-700"
-                />
-              ) : previewState.kind === 'text' && previewState.textContent !== null ? (
-                <pre className="h-full w-full overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-white p-4 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
-                  {previewState.textContent}
-                </pre>
-              ) : (
-                <div className="flex max-w-sm flex-col items-center gap-3 text-center">
-                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white shadow-sm dark:bg-slate-800">
-                    <Paperclip className="h-6 w-6 text-slate-400" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-medium text-slate-800 dark:text-slate-100">
-                      暂不支持内嵌预览此格式
-                    </div>
-                    <div className="mt-1 text-xs text-slate-400">
-                      {previewState.filename}（{formatBytes(previewState.sizeBytes)}）
-                    </div>
-                  </div>
-                  {previewState.localPath && (
-                    <button
-                      type="button"
-                      onClick={() => openLocalFile(previewState.localPath)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      使用系统默认程序打开
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <AttachmentPreviewModal
+          state={previewState}
+          onClose={closePreview}
+          onToast={onToast}
+        />
       )}
 
       {/* Remote image safety disclaimer confirmation dialog */}
