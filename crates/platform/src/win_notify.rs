@@ -165,11 +165,16 @@ fn build_toast_xml(notif: &MailNotification, icon_path: Option<&PathBuf>) -> Str
         .unwrap_or_default();
 
     let msg_id_escaped = xml_escape(&notif.message_id);
+    let body_text = if notif.body_preview.trim().is_empty() {
+        notif.subject.as_str()
+    } else {
+        notif.body_preview.as_str()
+    };
 
     if let Some(code) = &notif.otp_code {
         let code_escaped = xml_escape(code);
-        let title_escaped = xml_escape(&format!("[验证码: {code}] {}", notif.title));
-        let body_escaped = xml_escape(&notif.body);
+        let title_escaped = xml_escape(&format!("[验证码: {code}] {}", notif.sender));
+        let body_escaped = xml_escape(&format!("{}\n{}", notif.subject, body_text));
         format!(
             r#"<toast launch="action=open&amp;msg={msg_id_escaped}">
   <visual>
@@ -186,8 +191,8 @@ fn build_toast_xml(notif: &MailNotification, icon_path: Option<&PathBuf>) -> Str
 </toast>"#
         )
     } else {
-        let title_escaped = xml_escape(&notif.title);
-        let body_escaped = xml_escape(&notif.body);
+        let title_escaped = xml_escape(&notif.sender);
+        let body_escaped = xml_escape(&format!("{}\n{}", notif.subject, body_text));
         format!(
             r#"<toast launch="action=open&amp;msg={msg_id_escaped}">
   <visual>

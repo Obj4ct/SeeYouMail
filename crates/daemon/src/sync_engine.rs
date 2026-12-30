@@ -6,7 +6,9 @@ use rusqlite::params;
 use seeyoumail_core::{
     db, imap, mime, oauth, providers::ProviderRegistry, smtp, CoreError, Result,
 };
-use seeyoumail_platform::{set_clipboard_text, trim_working_set, MailNotification};
+use seeyoumail_platform::{
+    set_clipboard_text, trim_working_set, MailNotification, NotificationTheme,
+};
 use seeyoumail_proto::{
     events, AccountSummary, AuthType, NewMailEvent, OtpDetectedEvent, OutboxStatusEvent, RpcPacket,
     SyncProgressEvent,
@@ -217,6 +219,67 @@ async fn sync_all_enabled_accounts(state: &Arc<DaemonState>) {
     let _ = trim_working_set();
 }
 
+/// Sync a single account by ID (discovers added/removed remote folders, syncs INBOX & Sent, reconciles).
+pub async fn sync_account_by_id(state: &Arc<DaemonState>, account_id: &str) -> Result<usize> {
+    let maybe_acc = {
+        let conn = state.db.lock().unwrap();
+        db::get_account(&conn, account_id)?
+    };
+    let Some((acc, secret_ref)) = maybe_acc else {
+        return Err(CoreError::NotFound("账号不存在".into()));
+    };
+    if !acc.enabled || acc.provider_id == "demo" {
+        emit_sync_progress(
+            state,
+            &acc.id,
+            None,
+            "done",
+            0,
+            0,
+            Some(format!("{} 已是最新", acc.display_name.if_empty_or(&acc.email))),
+        );
+        return Ok(0);
+    }
+
+    match sync_single_account(state, &acc, &secret_ref).await {
+        Ok(n) => {
+            let label = if acc.display_name.trim().is_empty() {
+                acc.email.as_str()
+            } else {
+                acc.display_name.as_str()
+            };
+            let msg = if n > 0 {
+                format!("「{label}」同步完成：拉取到 {n} 封新邮件")
+            } else {
+                format!("「{label}」同步完成：文件夹与邮件已是最新")
+            };
+            emit_sync_progress(state, &acc.id, None, "done", n, n, Some(msg));
+            state.shrink_db();
+            let _ = trim_working_set();
+            Ok(n)
+        }
+        Err(e) => {
+            let reason = format!("{}: {}", acc.email, e);
+            emit_sync_progress(state, &acc.id, None, "error", 0, 0, Some(reason));
+            Err(e)
+        }
+    }
+}
+
+trait StrFallback {
+    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str;
+}
+
+impl StrFallback for String {
+    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.trim().is_empty() {
+            fallback
+        } else {
+            self.as_str()
+        }
+    }
+}
+
 pub(crate) async fn resolve_secret_or_refresh(
     state: &Arc<DaemonState>,
     acc: &AccountSummary,
@@ -301,10 +364,27 @@ async fn sync_single_account(
     let mut inbox_remote = "INBOX".to_string();
     let mut sent_folder: Option<(String, String)> = None;
     let mut extra_reconcile_folders: Vec<(String, String, bool)> = Vec::new();
+    let mut folders_changed = false;
 
     {
         let conn = state.db.lock().unwrap();
+        let existing_remote_names: std::collections::HashSet<String> = conn
+            .prepare("SELECT remote_name FROM folders WHERE account_id = ?1")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![acc.id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|iter| iter.filter_map(|x| x.ok()).collect())
+            })
+            .unwrap_or_default();
+
+        let discovered_remote_names: std::collections::HashSet<&str> =
+            folders.iter().map(|f| f.remote_name.as_str()).collect();
+
         for f in &folders {
+            if !existing_remote_names.contains(&f.remote_name) {
+                folders_changed = true;
+            }
             let fid = db::ensure_folder(
                 &conn,
                 &acc.id,
@@ -322,6 +402,39 @@ async fn sync_single_account(
                 extra_reconcile_folders.push((fid, f.remote_name.clone(), force_read));
             }
         }
+
+        // Remove locally cached custom folders that no longer exist on the remote IMAP server
+        if !folders.is_empty() {
+            let stale_custom_ids: Vec<String> = conn
+                .prepare("SELECT id, remote_name FROM folders WHERE account_id = ?1 AND role IS NULL")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![acc.id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .ok()
+                    .map(|iter| {
+                        iter.filter_map(|x| x.ok())
+                            .filter(|(_, rname)| !discovered_remote_names.contains(rname.as_str()))
+                            .map(|(id, _)| id)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+
+            for stale_id in stale_custom_ids {
+                if conn
+                    .execute("DELETE FROM folders WHERE id = ?1", params![stale_id])
+                    .is_ok()
+                {
+                    folders_changed = true;
+                }
+            }
+        }
+    }
+
+    if folders_changed {
+        state.notify_db_changed(&["folders"], Some(acc.id.clone()));
     }
 
     let mut synced_count = 0usize;
@@ -400,18 +513,30 @@ async fn sync_single_account(
                     ));
                 }
 
-                // Trigger native Windows Toast notification with OTP copy button
+                // Trigger custom themed Win32 notification card (falls back to Windows Toast)
                 if let Some(notifier) = state.notifier.lock().unwrap().clone() {
-                    let title = if parsed.from_name.is_empty() {
+                    let sender = if parsed.from_name.is_empty() {
                         parsed.from_addr.clone()
                     } else {
                         parsed.from_name.clone()
                     };
+                    let cfg_theme = {
+                        let cfg = state.config.lock().unwrap();
+                        NotificationTheme {
+                            theme: cfg.theme.clone(),
+                            glass_style: cfg.glass_style.clone(),
+                            glass_intensity: cfg.glass_intensity,
+                        }
+                    };
                     let _ = notifier.show(&MailNotification {
                         message_id: msg_id.clone(),
-                        title,
-                        body: parsed.subject.clone(),
+                        original_folder_id: Some(fid.clone()),
+                        sender,
+                        subject: parsed.subject.clone(),
+                        body_preview: parsed.snippet.clone(),
                         otp_code: otp_code.clone(),
+                        theme: cfg_theme,
+                        is_test: false,
                     });
                 }
 

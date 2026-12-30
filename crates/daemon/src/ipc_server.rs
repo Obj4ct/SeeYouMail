@@ -5,19 +5,20 @@ use std::time::Duration;
 
 use rusqlite::params;
 use seeyoumail_core::{
-    db, export, imap, oauth, providers::ProviderRegistry, save_config, smtp, updater,
+    carddav, db, export, imap, oauth, providers::ProviderRegistry, save_config, smtp, updater,
 };
 use seeyoumail_platform::{current_memory_stats, open_url_in_browser, set_autostart, trim_working_set};
 use seeyoumail_proto::{
     error_codes, events, methods, AccountAddParams, AccountIdParams, AccountSummary,
     AccountTestParams, AccountTestResult, AccountUpdateParams, AccountUpdateProxyParams, AckResult,
-    AppConfig, AuthType, DaemonStatusResult, DownloadAttachmentParams, DownloadAttachmentResult,
-    DraftDeleteParams, DraftSaveParams, DraftSaveResult, ExportEmlParams, FetchBodyParams,
-    MessageDeleteParams, MessageIdsFlagParams, MessageMoveParams, MessageSetAsideParams,
-    OAuthPollParams, OAuthPollResult, OAuthStartParams, OAuthStartResult, OutboxEnqueueParams,
-    OutboxEnqueueResult, OutboxIdParams, OutboxStatusEvent, OutboxUndoResult, RpcPacket,
-    SenderTrustParams, ShowWindowParams, SyncTriggerParams, UiClosingParams, UiHeartbeatParams,
-    UiHelloParams, UiHelloResult,
+    AppConfig, AuthType, ContactsSyncParams, ContactsSyncResult, DaemonStatusResult,
+    DownloadAttachmentParams, DownloadAttachmentResult, DraftDeleteParams, DraftSaveParams,
+    DraftSaveResult, ExportEmlParams, FetchBodyParams, FolderCreateParams, FolderCreateResult,
+    FolderDeleteParams, FolderRenameParams, MessageDeleteParams, MessageIdsFlagParams,
+    MessageMoveParams, MessageSetAsideParams, OAuthPollParams, OAuthPollResult, OAuthStartParams,
+    OAuthStartResult, OutboxEnqueueParams, OutboxEnqueueResult, OutboxIdParams, OutboxStatusEvent,
+    OutboxUndoResult, RpcPacket, SenderTrustParams, ShowWindowParams, SyncTriggerParams,
+    UiClosingParams, UiHeartbeatParams, UiHelloParams, UiHelloResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -551,9 +552,238 @@ async fn dispatch_rpc(
                         tracing::warn!("On-demand folder sync failed for {fid}: {e}");
                     }
                 });
+            } else if let Some(aid) = p.account_id {
+                let bg_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(e) = crate::sync_engine::sync_account_by_id(&bg_state, &aid).await {
+                        tracing::warn!("Single-account sync failed for {aid}: {e}");
+                    }
+                });
             } else {
                 state.trigger_sync.notify_waiters();
             }
+            Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
+        }
+        methods::FOLDER_CREATE => {
+            let p: FolderCreateParams = parse_params(params)?;
+            let clean_name = p.name.trim();
+            if clean_name.is_empty() {
+                return Err((error_codes::INVALID_PARAMS, "文件夹名称不能为空".into()));
+            }
+            if clean_name.chars().count() > 64 {
+                return Err((error_codes::INVALID_PARAMS, "文件夹名称不能超过 64 个字符".into()));
+            }
+            if clean_name.contains('/') || clean_name.contains('\\') || clean_name.chars().any(|c| c.is_control()) {
+                return Err((
+                    error_codes::INVALID_PARAMS,
+                    "文件夹名称不能包含斜杠或控制字符".into(),
+                ));
+            }
+
+            let (acc, secret_ref) = {
+                let conn = state.db.lock().unwrap();
+                db::get_account(&conn, &p.account_id)
+                    .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?
+                    .ok_or_else(|| (error_codes::NOT_FOUND, "账号不存在".into()))?
+            };
+
+            let remote_name = imap::encode_imap_utf7(clean_name);
+
+            {
+                let conn = state.db.lock().unwrap();
+                let dup: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM folders WHERE account_id = ?1 AND (remote_name = ?2 OR display_name = ?3))",
+                        params![acc.id, remote_name, clean_name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if dup {
+                    return Err((error_codes::INVALID_PARAMS, "同名文件夹已存在".into()));
+                }
+            }
+
+            if acc.enabled && acc.provider_id != "demo" {
+                let secret = crate::sync_engine::resolve_secret_or_refresh(state, &acc, &secret_ref)
+                    .await
+                    .map_err(|e| (error_codes::AUTH_ERROR, e.to_string()))?;
+                let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                let mut session = imap::connect_and_login(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    acc.imap_tls,
+                    acc.proxy_mode,
+                    acc.proxy_url.as_deref(),
+                    &acc.provider_id,
+                    &acc.email,
+                    &auth,
+                )
+                .await
+                .map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+                let create_res = imap::create_remote_folder(&mut session, &remote_name).await;
+                let _ = session.logout().await;
+                create_res.map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+            }
+
+            let folder_id = {
+                let conn = state.db.lock().unwrap();
+                db::ensure_folder(&conn, &acc.id, &remote_name, clean_name, None)
+                    .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?
+            };
+            state.notify_db_changed(&["folders"], Some(acc.id));
+
+            Ok(serde_json::to_value(FolderCreateResult {
+                folder_id,
+                remote_name,
+                display_name: clean_name.to_string(),
+            })
+            .unwrap())
+        }
+        methods::FOLDER_RENAME => {
+            let p: FolderRenameParams = parse_params(params)?;
+            let clean_name = p.new_name.trim();
+            if clean_name.is_empty() {
+                return Err((error_codes::INVALID_PARAMS, "新文件夹名称不能为空".into()));
+            }
+            if clean_name.chars().count() > 64 {
+                return Err((error_codes::INVALID_PARAMS, "文件夹名称不能超过 64 个字符".into()));
+            }
+            if clean_name.contains('/') || clean_name.contains('\\') || clean_name.chars().any(|c| c.is_control()) {
+                return Err((
+                    error_codes::INVALID_PARAMS,
+                    "文件夹名称不能包含斜杠或控制字符".into(),
+                ));
+            }
+
+            let (acc_id, old_remote, role): (String, String, Option<String>) = {
+                let conn = state.db.lock().unwrap();
+                conn.query_row(
+                    "SELECT account_id, remote_name, role FROM folders WHERE id = ?1",
+                    params![p.folder_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| (error_codes::NOT_FOUND, "文件夹不存在".into()))?
+            };
+
+            if role.is_some() {
+                return Err((error_codes::INVALID_PARAMS, "系统文件夹不允许重命名".into()));
+            }
+
+            // Preserve parent hierarchy prefix if nested (e.g. "Parent/Old" -> "Parent/New")
+            let encoded_leaf = imap::encode_imap_utf7(clean_name);
+            let new_remote = if let Some(idx) = old_remote.rfind(['/', '.']) {
+                format!("{}{}", &old_remote[..=idx], encoded_leaf)
+            } else {
+                encoded_leaf
+            };
+
+            if new_remote == old_remote {
+                return Ok(serde_json::to_value(AckResult { ok: true }).unwrap());
+            }
+
+            let (acc, secret_ref) = {
+                let conn = state.db.lock().unwrap();
+                let dup: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM folders WHERE account_id = ?1 AND remote_name = ?2 AND id != ?3)",
+                        params![acc_id, new_remote, p.folder_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 0;
+                if dup {
+                    return Err((error_codes::INVALID_PARAMS, "目标文件夹名称已存在".into()));
+                }
+                db::get_account(&conn, &acc_id)
+                    .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?
+                    .ok_or_else(|| (error_codes::NOT_FOUND, "账号不存在".into()))?
+            };
+
+            if acc.enabled && acc.provider_id != "demo" {
+                let secret = crate::sync_engine::resolve_secret_or_refresh(state, &acc, &secret_ref)
+                    .await
+                    .map_err(|e| (error_codes::AUTH_ERROR, e.to_string()))?;
+                let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                let mut session = imap::connect_and_login(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    acc.imap_tls,
+                    acc.proxy_mode,
+                    acc.proxy_url.as_deref(),
+                    &acc.provider_id,
+                    &acc.email,
+                    &auth,
+                )
+                .await
+                .map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+                let rename_res = imap::rename_remote_folder(&mut session, &old_remote, &new_remote).await;
+                let _ = session.logout().await;
+                rename_res.map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+            }
+
+            {
+                let conn = state.db.lock().unwrap();
+                conn.execute(
+                    "UPDATE folders SET remote_name = ?1, display_name = ?2 WHERE id = ?3",
+                    params![new_remote, clean_name, p.folder_id],
+                )
+                .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?;
+            }
+            state.notify_db_changed(&["folders"], Some(acc.id));
+            Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
+        }
+        methods::FOLDER_DELETE => {
+            let p: FolderDeleteParams = parse_params(params)?;
+            let (acc_id, remote_name, role): (String, String, Option<String>) = {
+                let conn = state.db.lock().unwrap();
+                conn.query_row(
+                    "SELECT account_id, remote_name, role FROM folders WHERE id = ?1",
+                    params![p.folder_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| (error_codes::NOT_FOUND, "文件夹不存在".into()))?
+            };
+
+            if role.is_some() {
+                return Err((error_codes::INVALID_PARAMS, "系统文件夹不允许删除".into()));
+            }
+
+            let (acc, secret_ref) = {
+                let conn = state.db.lock().unwrap();
+                db::get_account(&conn, &acc_id)
+                    .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?
+                    .ok_or_else(|| (error_codes::NOT_FOUND, "账号不存在".into()))?
+            };
+
+            if acc.enabled && acc.provider_id != "demo" {
+                let secret = crate::sync_engine::resolve_secret_or_refresh(state, &acc, &secret_ref)
+                    .await
+                    .map_err(|e| (error_codes::AUTH_ERROR, e.to_string()))?;
+                let auth = imap::auth_from_secret(acc.auth_type, &secret);
+                let mut session = imap::connect_and_login(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    acc.imap_tls,
+                    acc.proxy_mode,
+                    acc.proxy_url.as_deref(),
+                    &acc.provider_id,
+                    &acc.email,
+                    &auth,
+                )
+                .await
+                .map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+                let del_res = imap::delete_remote_folder(&mut session, &remote_name).await;
+                let _ = session.logout().await;
+                del_res.map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
+            }
+
+            {
+                let conn = state.db.lock().unwrap();
+                conn.execute("DELETE FROM folders WHERE id = ?1", params![p.folder_id])
+                    .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?;
+            }
+            state.notify_db_changed(&["folders", "messages"], Some(acc.id));
             Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
         }
         methods::SYNC_FETCH_BODY => {
@@ -1442,6 +1672,106 @@ async fn dispatch_rpc(
             .await
             .map_err(|e| (error_codes::NETWORK_ERROR, e.to_string()))?;
             Ok(serde_json::to_value(res).unwrap())
+        }
+        methods::CONTACTS_DIRECTORY_LIST => {
+            let conn = state.db.lock().unwrap();
+            let dirs = db::list_account_directories(&conn)
+                .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?;
+            Ok(serde_json::to_value(dirs).unwrap())
+        }
+        methods::CONTACTS_SYNC => {
+            let p: ContactsSyncParams = serde_json::from_value(params).unwrap_or_default();
+            let targets: Vec<(AccountSummary, String)> = {
+                let conn = state.db.lock().unwrap();
+                if let Some(aid) = p.account_id.as_deref() {
+                    db::get_account(&conn, aid)
+                        .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?
+                        .into_iter()
+                        .filter(|(a, _)| a.enabled && a.provider_id != "demo")
+                        .collect()
+                } else {
+                    db::list_accounts(&conn)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| a.enabled && a.provider_id != "demo")
+                        .filter_map(|a| db::get_account(&conn, &a.id).ok().flatten())
+                        .collect()
+                }
+            };
+
+            let mut synced_accounts = 0usize;
+            let mut total_contacts = 0usize;
+            let mut notes: Vec<String> = Vec::new();
+
+            for (acc, secret_ref) in targets {
+                let secret = match crate::sync_engine::resolve_secret_or_refresh(state, &acc, &secret_ref).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        notes.push(format!("{}: 凭据无效 ({e})", acc.email));
+                        continue;
+                    }
+                };
+                match carddav::discover_and_fetch_contacts(&acc, &secret).await {
+                    Ok(list) => {
+                        let conn = state.db.lock().unwrap();
+                        let count = db::replace_carddav_contacts(&conn, &acc.id, &list).unwrap_or(0);
+                        synced_accounts += 1;
+                        total_contacts += count;
+                    }
+                    Err(e) => {
+                        tracing::info!("CardDAV sync skipped for {}: {e}", acc.email);
+                        notes.push(format!("{} 未开放 CardDAV（已保留同域名往来聚合）", acc.email));
+                    }
+                }
+            }
+
+            if synced_accounts > 0 {
+                state.notify_db_changed(&["directory_contacts"], None);
+            }
+
+            let message = if synced_accounts > 0 {
+                format!("已同步 {synced_accounts} 个邮箱的远端通讯录，共 {total_contacts} 位联系人")
+            } else if !notes.is_empty() {
+                notes.join("；")
+            } else {
+                "暂无可同步的启用邮箱账号".to_string()
+            };
+
+            Ok(serde_json::to_value(ContactsSyncResult {
+                synced_accounts,
+                total_contacts,
+                message,
+            })
+            .unwrap())
+        }
+        methods::NOTIFY_TEST => {
+            let notifier = state
+                .notifier
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| (error_codes::INTERNAL_ERROR, "通知模块尚未初始化".into()))?;
+            let cfg_theme = {
+                let cfg = state.config.lock().unwrap();
+                seeyoumail_platform::NotificationTheme {
+                    theme: cfg.theme.clone(),
+                    glass_style: cfg.glass_style.clone(),
+                    glass_intensity: cfg.glass_intensity,
+                }
+            };
+            notifier
+                .show(&seeyoumail_platform::MailNotification {
+                    message_id: "test-notification".to_string(),
+                    original_folder_id: Some("test-inbox".to_string()),
+                    sender: "SeeYouMail 安全中心".to_string(),
+                    subject: "登录验证码与主题通知预览".to_string(),
+                    body_preview: "这是一条预览通知，用于查看当前外观主题、玻璃风格与磨砂浓度下的卡片效果。".to_string(),
+                    otp_code: Some("849201".to_string()),
+                    theme: cfg_theme,
+                    is_test: true,
+                })
+                .map_err(|e| (error_codes::INTERNAL_ERROR, e.to_string()))?;
+            Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
         }
         _ => Err((error_codes::METHOD_NOT_FOUND, format!("未知方法: {method}"))),
     }

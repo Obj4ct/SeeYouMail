@@ -1,4 +1,5 @@
 pub mod blobs;
+pub mod carddav;
 pub mod db;
 pub mod export;
 pub mod imap;

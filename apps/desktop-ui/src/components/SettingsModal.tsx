@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, FileDown, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import { Activity, Bell, FileDown, HardDrive, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
 import pkg from '../../package.json';
 import type { AccountSummary, AppConfig, DaemonStatus } from '../types';
 import {
@@ -86,12 +86,31 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleSave = async () => {
     try {
-      const saved = await daemonCall<AppConfig>('config.update', draft);
+      const payload: AppConfig = {
+        ...draft,
+        glass_style: glassStyle,
+        glass_intensity: glassIntensity,
+      };
+      const saved = await daemonCall<AppConfig>('config.update', payload);
       onConfigSaved(saved);
       onToast('设置已保存并生效');
       onClose();
     } catch (e) {
       onToast(`保存失败：${String(e)}`);
+    }
+  };
+
+  const handleTestNotify = async () => {
+    try {
+      await daemonCall<AppConfig>('config.update', {
+        ...draft,
+        glass_style: glassStyle,
+        glass_intensity: glassIntensity,
+      });
+      await daemonCall('notify.test');
+      onToast('已发送测试通知卡片');
+    } catch (e) {
+      onToast(`发送测试通知失败：${String(e)}`);
     }
   };
 
@@ -237,6 +256,21 @@ export const SettingsModal: React.FC<Props> = ({
               <option value="light">浅色模式</option>
               <option value="dark">深色模式</option>
             </select>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">右下角通知卡片</div>
+              <div className="text-slate-600 dark:text-slate-300">原生低内存渲染，自动匹配当前主题与玻璃风格</div>
+            </div>
+            <button
+              type="button"
+              onClick={handleTestNotify}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:border-white/15 dark:bg-slate-800/80 dark:text-slate-100"
+            >
+              <Bell className="h-3.5 w-3.5" />
+              发送测试通知
+            </button>
           </div>
 
           <div className="flex items-center justify-between">

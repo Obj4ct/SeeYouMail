@@ -6,9 +6,12 @@ import {
   BookUser,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Download,
   FileEdit,
+  FolderPlus,
   Inbox,
   Info,
   Layers,
@@ -137,6 +140,35 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [threadDetails, setThreadDetails] = useState<MessageDetail[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [syncingAccounts, setSyncingAccounts] = useState<Set<string>>(() => new Set());
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('seeyoumail.collapsedAccounts');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.filter((x) => typeof x === 'string'));
+      }
+    } catch {
+      // ignore
+    }
+    return new Set();
+  });
+  const toggleAccountCollapse = useCallback((accountId: string) => {
+    setCollapsedAccounts((prev) => {
+      const next = new Set(prev);
+      if (next.has(accountId)) {
+        next.delete(accountId);
+      } else {
+        next.add(accountId);
+      }
+      try {
+        localStorage.setItem('seeyoumail.collapsedAccounts', JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
   const [pullSyncHint, setPullSyncHint] = useState(false);
   const topWheelAccumRef = useRef(0);
   const lastWheelSyncAtRef = useRef(0);
@@ -195,6 +227,15 @@ export default function App() {
     label: string;
     clearSelectionAfter?: boolean;
   } | null>(null);
+  const [folderDialog, setFolderDialog] = useState<
+    | { mode: 'create'; accountId: string; accountLabel: string }
+    | { mode: 'rename'; folder: FolderRow }
+    | null
+  >(null);
+  const [folderNameInput, setFolderNameInput] = useState('');
+  const [folderDialogBusy, setFolderDialogBusy] = useState(false);
+  const [folderDeleteDialog, setFolderDeleteDialog] = useState<FolderRow | null>(null);
+  const [folderDeleteBusy, setFolderDeleteBusy] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeqRef = useRef(1);
@@ -234,6 +275,28 @@ export default function App() {
     const alpha = glassStyle === 'minimal' ? 255 : Math.round((glassIntensity / 100) * 195);
     setWindowGlass(isDark, alpha).catch(() => {});
   }, [glassIntensity, glassStyle, config?.theme]);
+
+  // Keep daemon config in sync with glass style & intensity so native notification cards match theme immediately
+  useEffect(() => {
+    if (!config) return;
+    if (
+      config.glass_style === glassStyle &&
+      config.glass_intensity === glassIntensity
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      daemonCall<AppConfig>('config.update', {
+        ...config,
+        glass_style: glassStyle,
+        glass_intensity: glassIntensity,
+      })
+        .then((saved) => setConfig(saved))
+        .catch(() => {});
+    }, 260);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [glassStyle, glassIntensity, config?.theme]);
 
   const [isDark, setIsDark] = useState(false);
 
@@ -438,16 +501,25 @@ export default function App() {
     }
   }, [selectedId]);
 
+  // Derived flag: whether the currently selected email (in list or loaded thread detail) is unread.
+  // Using a reactive value ensures opening an email from a Windows notification (before `messages`
+  // or `threadDetails` finish loading) still triggers auto-mark-read once data arrives.
+  const selectedHasUnread = useMemo(() => {
+    if (!selectedId) return false;
+    const displayItem =
+      displayedMessages.find((m) => m.id === selectedId) ??
+      messages.find((m) => m.id === selectedId);
+    if (displayItem) return !displayItem.is_read;
+    return threadDetails.some((d) => !d.is_read);
+  }, [selectedId, displayedMessages, messages, threadDetails]);
+
   // Auto mark the currently selected unread email (or merged group / thread) as read after configured delay.
   // If the user explicitly clicked "Mark as unread" while on this email, keep it unread
   // until they click the email again (readRetryTick increments) or switch away and back.
   useEffect(() => {
     if (!selectedId || autoMarkReadSecs < 0) return;
     if (lastAutoReadIdRef.current === selectedId) return;
-    const displayItem =
-      displayedMessagesRef.current.find((m) => m.id === selectedId) ??
-      messagesRef.current.find((m) => m.id === selectedId);
-    if (!displayItem || displayItem.is_read) return;
+    if (!selectedHasUnread) return;
 
     const targetSelectedId = selectedId;
     const timer = window.setTimeout(async () => {
@@ -504,7 +576,7 @@ export default function App() {
     }, autoMarkReadSecs * 1000);
 
     return () => window.clearTimeout(timer);
-  }, [selectedId, autoMarkReadSecs, readRetryTick, effectiveGrouping, threaded]);
+  }, [selectedId, selectedHasUnread, autoMarkReadSecs, readRetryTick, effectiveGrouping, threaded]);
 
   // Subscribe to daemon real-time events (single subscription with live refreshRef)
   useEffect(() => {
@@ -526,19 +598,54 @@ export default function App() {
         scheduleRefresh();
       } else if (event === 'event.sync_progress') {
         const phase = String(payload.phase ?? '');
+        const accId = typeof payload.account_id === 'string' ? payload.account_id : '';
         const msg = typeof payload.message === 'string' ? payload.message : '';
         if (phase === 'done') {
           setSyncing(false);
+          if (accId === 'all') {
+            setSyncingAccounts(new Set());
+          } else if (accId) {
+            setSyncingAccounts((prev) => {
+              if (!prev.has(accId)) return prev;
+              const next = new Set(prev);
+              next.delete(accId);
+              return next;
+            });
+          }
           if (msg) {
             showToast(msg, msg.includes('暂无启用') ? 'warning' : 'success');
           }
         } else if (phase === 'error') {
           setSyncing(false);
+          if (accId) {
+            setSyncingAccounts((prev) => {
+              if (!prev.has(accId)) return prev;
+              const next = new Set(prev);
+              next.delete(accId);
+              return next;
+            });
+          }
           showToast(`同步失败：${msg || '请检查网络、代理或授权码设置'}`, 'error');
         } else if (phase === 'idle') {
           setSyncing(false);
+          if (accId) {
+            setSyncingAccounts((prev) => {
+              if (!prev.has(accId)) return prev;
+              const next = new Set(prev);
+              next.delete(accId);
+              return next;
+            });
+          }
         } else {
           setSyncing(true);
+          if (accId && accId !== 'all') {
+            setSyncingAccounts((prev) => {
+              if (prev.has(accId)) return prev;
+              const next = new Set(prev);
+              next.add(accId);
+              return next;
+            });
+          }
         }
       } else if (event === 'event.otp_detected') {
         showToast(`检测到验证码：${String(payload.code ?? '')}`, 'info');
@@ -549,7 +656,13 @@ export default function App() {
           setComposeOpen(true);
         }
         if (typeof payload.open_message_id === 'string') {
-          setSelectedId(payload.open_message_id);
+          const msgId = payload.open_message_id;
+          lastAutoReadIdRef.current = null;
+          setScope('unified_inbox');
+          setActiveFolderId(null);
+          setSelectedId(msgId);
+          setReadRetryTick((t) => t + 1);
+          refreshRef.current();
         }
       }
     }).then((fn) => {
@@ -1074,6 +1187,125 @@ export default function App() {
     daemonCall('sync.trigger', { folder_id: folderId }).catch(() => {});
   }, []);
 
+  const syncAccount = async (acc: AccountSummary) => {
+    setSyncingAccounts((prev) => {
+      const next = new Set(prev);
+      next.add(acc.id);
+      return next;
+    });
+    try {
+      await daemonCall('sync.trigger', { account_id: acc.id });
+      showToast(`正在同步「${acc.display_name || acc.email}」（含远端文件夹）…`);
+    } catch (e) {
+      setSyncingAccounts((prev) => {
+        const next = new Set(prev);
+        next.delete(acc.id);
+        return next;
+      });
+      showToast(`同步失败：${String(e)}`);
+    }
+  };
+
+  const openCreateFolderDialog = (acc: AccountSummary) => {
+    setFolderNameInput('');
+    setFolderDialog({
+      mode: 'create',
+      accountId: acc.id,
+      accountLabel: acc.display_name || acc.email,
+    });
+  };
+
+  const openRenameFolderDialog = (folder: FolderRow) => {
+    setFolderNameInput(folder.display_name);
+    setFolderDialog({ mode: 'rename', folder });
+  };
+
+  const handleSubmitFolderDialog = async () => {
+    if (!folderDialog || folderDialogBusy) return;
+    const name = folderNameInput.trim();
+    if (!name) {
+      showToast('请输入文件夹名称', 'warning');
+      return;
+    }
+    setFolderDialogBusy(true);
+    try {
+      if (folderDialog.mode === 'create') {
+        await daemonCall('folder.create', {
+          account_id: folderDialog.accountId,
+          name,
+        });
+        showToast(`已创建自定义文件夹「${name}」并同步至远端`, 'success');
+      } else {
+        await daemonCall('folder.rename', {
+          folder_id: folderDialog.folder.id,
+          new_name: name,
+        });
+        showToast(`已将文件夹重命名为「${name}」并同步至远端`, 'success');
+      }
+      setFolderDialog(null);
+      setFolderNameInput('');
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`操作失败：${String(e)}`, 'error');
+    } finally {
+      setFolderDialogBusy(false);
+    }
+  };
+
+  const handleConfirmFolderDelete = async () => {
+    if (!folderDeleteDialog || folderDeleteBusy) return;
+    const target = folderDeleteDialog;
+    setFolderDeleteBusy(true);
+    try {
+      await daemonCall('folder.delete', { folder_id: target.id });
+      if (scope === 'folder' && activeFolderId === target.id) {
+        setScope('unified_inbox');
+        setActiveFolderId(null);
+        setSelectedId(null);
+        setThreadDetails([]);
+      }
+      setFolderDeleteDialog(null);
+      showToast(`已删除自定义文件夹「${target.display_name}」并同步至远端`, 'success');
+      refreshMetaAndList();
+    } catch (e) {
+      showToast(`删除文件夹失败：${String(e)}`, 'error');
+    } finally {
+      setFolderDeleteBusy(false);
+    }
+  };
+
+  const handleFolderContextMenu = (e: React.MouseEvent, folder: FolderRow) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        label: '同步此文件夹',
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        onClick: () => {
+          syncFolderOnDemand(folder.id, true);
+          showToast(`正在同步「${folder.display_name}」…`);
+        },
+      },
+    ];
+    if (!folder.role) {
+      items.push(
+        {
+          label: '重命名文件夹',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onClick: () => openRenameFolderDialog(folder),
+        },
+        {
+          label: '删除文件夹…',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onClick: () => setFolderDeleteDialog(folder),
+        }
+      );
+    }
+    openCustomContextMenu(e.clientX, e.clientY, items);
+  };
+
   const triggerSync = async () => {
     setSyncing(true);
     try {
@@ -1115,6 +1347,13 @@ export default function App() {
   };
 
   const sidebarCollapsed = floatingRail && !railHovered;
+  const sidebarNavRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (sidebarCollapsed && sidebarNavRef.current) {
+      sidebarNavRef.current.scrollTop = 0;
+    }
+  }, [sidebarCollapsed]);
 
   return (
     <div
@@ -1232,7 +1471,12 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 space-y-0.5 overflow-x-hidden overflow-y-auto px-2.5 text-xs">
+        <nav
+          ref={sidebarNavRef}
+          className={`flex-1 space-y-0.5 overflow-x-hidden px-2.5 text-xs ${
+            sidebarCollapsed ? 'overflow-y-hidden' : 'overflow-y-auto'
+          }`}
+        >
           <NavItem
             active={scope === 'unified_inbox'}
             icon={<Inbox className="h-4 w-4" />}
@@ -1315,7 +1559,7 @@ export default function App() {
 
           <div className="my-3 border-t border-slate-200/70 dark:border-slate-800/80" />
 
-          <div className={`w-[196px] transition-opacity duration-200 ${sidebarCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100 delay-100'}`}>
+          <div className={`w-[196px] transition-opacity duration-200 ${sidebarCollapsed ? 'hidden' : 'opacity-100 delay-100'}`}>
           <div className="flex items-center justify-between whitespace-nowrap px-2 pb-1 text-[11px] font-medium text-slate-400">
             <span>邮箱账号</span>
             <button
@@ -1330,18 +1574,55 @@ export default function App() {
             </button>
           </div>
 
-          {accounts.map((acc) => (
+          {accounts.map((acc) => {
+            const isCollapsed = collapsedAccounts.has(acc.id);
+            return (
             <div key={acc.id} className="mb-2">
-              <div className="group flex items-center justify-between gap-1 whitespace-nowrap px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                <div className="flex min-w-0 items-center gap-2">
+              <div className="group flex items-center justify-between gap-1 whitespace-nowrap px-1 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <button
+                  type="button"
+                  onClick={() => toggleAccountCollapse(acc.id)}
+                  title={isCollapsed ? `展开 ${acc.email}` : `折叠 ${acc.email}`}
+                  className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left transition hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  {isCollapsed ? (
+                    <ChevronRight className="h-3 w-3 shrink-0 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                  )}
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                       acc.enabled ? 'bg-emerald-500' : 'bg-slate-400'
                     }`}
                   />
                   <span className="truncate">{acc.display_name || acc.email}</span>
-                </div>
+                </button>
                 <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      syncAccount(acc);
+                    }}
+                    disabled={!acc.enabled || syncingAccounts.has(acc.id)}
+                    title={`同步 ${acc.email}（同步邮件与远端文件夹）`}
+                    className="rounded p-0.5 text-slate-400 transition hover:bg-black/5 hover:text-brand-600 disabled:opacity-50 dark:hover:bg-white/10 dark:hover:text-blue-400"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${
+                        syncingAccounts.has(acc.id) ? 'animate-spin text-brand-600 dark:text-blue-400' : ''
+                      }`}
+                    />
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCreateFolderDialog(acc);
+                    }}
+                    title={`在 ${acc.email} 中新建自定义文件夹`}
+                    className="rounded p-0.5 text-slate-400 transition hover:bg-black/5 hover:text-brand-600 dark:hover:bg-white/10 dark:hover:text-blue-400"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                  </button>
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1365,32 +1646,74 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              {!isCollapsed && (
               <div className="ml-2 space-y-0.5">
                 {(foldersByAccount.get(acc.id) ?? []).map((f) => (
-                  <button
+                  <div
                     key={f.id}
                     onClick={() => {
                       setScope('folder');
                       setActiveFolderId(f.id);
                       syncFolderOnDemand(f.id);
                     }}
-                    className={`flex w-full items-center justify-between whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] transition ${
+                    onContextMenu={(e) => handleFolderContextMenu(e, f)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setScope('folder');
+                        setActiveFolderId(f.id);
+                        syncFolderOnDemand(f.id);
+                      }
+                    }}
+                    className={`group/folder flex w-full cursor-pointer items-center justify-between gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px] transition ${
                       scope === 'folder' && activeFolderId === f.id
                         ? 'bg-brand-600/10 font-semibold text-brand-700 dark:bg-brand-500/20 dark:text-blue-300'
                         : 'text-slate-600 hover:bg-black/5 dark:text-slate-400 dark:hover:bg-white/5'
                     }`}
                   >
                     <span className="truncate">{f.display_name}</span>
-                    {f.unread_count > 0 && (
-                      <span className="rounded-full bg-brand-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-brand-700 dark:text-blue-300">
-                        {f.unread_count}
-                      </span>
-                    )}
-                  </button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {!f.role && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openRenameFolderDialog(f);
+                            }}
+                            title={`重命名文件夹「${f.display_name}」`}
+                            className="rounded p-0.5 text-slate-400 opacity-0 transition hover:bg-black/10 hover:text-brand-600 group-hover/folder:opacity-100 dark:hover:bg-white/10 dark:hover:text-blue-400"
+                          >
+                            <Pencil className="h-2.5 w-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setFolderDeleteDialog(f);
+                            }}
+                            title={`删除文件夹「${f.display_name}」`}
+                            className="rounded p-0.5 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover/folder:opacity-100 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                          </button>
+                        </>
+                      )}
+                      {f.unread_count > 0 && (
+                        <span className="rounded-full bg-brand-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-brand-700 dark:text-blue-300">
+                          {f.unread_count}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 ))}
               </div>
+              )}
             </div>
-          ))}
+            );
+          })}
           </div>
         </nav>
 
@@ -2029,6 +2352,126 @@ export default function App() {
                 className="w-full rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
               >
                 取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create / Rename custom folder dialog */}
+      {folderDialog && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!folderDialogBusy) setFolderDialog(null);
+          }}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-2xl glass-modal p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-600/10 text-brand-600 dark:bg-brand-500/20 dark:text-blue-400">
+                {folderDialog.mode === 'create' ? (
+                  <FolderPlus className="h-4.5 w-4.5" />
+                ) : (
+                  <Pencil className="h-4.5 w-4.5" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {folderDialog.mode === 'create' ? '新建自定义文件夹' : '重命名自定义文件夹'}
+                </h3>
+                <p className="mt-1 break-words text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  {folderDialog.mode === 'create'
+                    ? `将在「${folderDialog.accountLabel}」中创建并同步到远端邮箱。`
+                    : `将「${folderDialog.folder.display_name}」重命名并同步到远端邮箱。`}
+                </p>
+              </div>
+            </div>
+            <input
+              type="text"
+              autoFocus
+              value={folderNameInput}
+              disabled={folderDialogBusy}
+              maxLength={64}
+              placeholder="输入文件夹名称（不支持 / 或 \\）"
+              onChange={(e) => setFolderNameInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSubmitFolderDialog();
+                } else if (e.key === 'Escape' && !folderDialogBusy) {
+                  setFolderDialog(null);
+                }
+              }}
+              className="mt-3.5 w-full rounded-xl border border-slate-200 bg-white/90 px-3 py-2 text-xs text-slate-900 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-100"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={folderDialogBusy}
+                onClick={() => setFolderDialog(null)}
+                className="rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={folderDialogBusy || !folderNameInput.trim()}
+                onClick={handleSubmitFolderDialog}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
+              >
+                {folderDialogBusy && <RefreshCw className="h-3 w-3 animate-spin" />}
+                {folderDialog.mode === 'create' ? '创建并同步' : '保存并同步'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete custom folder confirmation dialog */}
+      {folderDeleteDialog && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!folderDeleteBusy) setFolderDeleteDialog(null);
+          }}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-2xl glass-modal p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400">
+                <Trash2 className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  删除自定义文件夹
+                </h3>
+                <p className="mt-1 break-words text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  确定要删除「{folderDeleteDialog.display_name}」吗？该操作会同步删除远端邮箱中的此文件夹（部分邮箱要求文件夹为空或会一并删除其中邮件），删除后无法撤销。
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={folderDeleteBusy}
+                onClick={() => setFolderDeleteDialog(null)}
+                className="rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={folderDeleteBusy}
+                onClick={handleConfirmFolderDelete}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                {folderDeleteBusy && <RefreshCw className="h-3 w-3 animate-spin" />}
+                确认删除并同步远端
               </button>
             </div>
           </div>

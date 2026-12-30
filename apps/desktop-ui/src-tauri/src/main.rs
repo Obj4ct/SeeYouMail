@@ -204,6 +204,47 @@ fn open_local_file(path: String) -> Result<(), String> {
 }
 
 #[derive(serde::Serialize)]
+struct PreviewFileData {
+    base64: String,
+    mime_type: String,
+    size_bytes: u64,
+}
+
+#[tauri::command]
+async fn read_preview_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<PreviewFileData, String> {
+    let blobs_dir = state.paths.blobs_dir();
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        const MAX_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+        let target = std::path::PathBuf::from(&path);
+        let canon_target = std::fs::canonicalize(&target)
+            .map_err(|e| format!("读取附件文件失败: {e}"))?;
+        let canon_blobs = std::fs::canonicalize(&blobs_dir)
+            .map_err(|e| format!("定位缓存目录失败: {e}"))?;
+        if !canon_target.starts_with(&canon_blobs) {
+            return Err("仅允许预览本地邮件缓存目录内的附件".to_string());
+        }
+        let meta = std::fs::metadata(&canon_target)
+            .map_err(|e| format!("获取附件信息失败: {e}"))?;
+        if meta.len() > MAX_PREVIEW_BYTES {
+            return Err("附件超过 20 MB，暂不支持内嵌预览，请使用系统默认程序打开".to_string());
+        }
+        let bytes = std::fs::read(&canon_target)
+            .map_err(|e| format!("读取附件内容失败: {e}"))?;
+        Ok(PreviewFileData {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            mime_type: guess_mime_type(&canon_target).to_string(),
+            size_bytes: meta.len(),
+        })
+    })
+    .await
+    .map_err(|e| format!("预览任务异常: {e}"))?
+}
+
+#[derive(serde::Serialize)]
 struct PickedFile {
     filename: String,
     path: String,
@@ -242,46 +283,55 @@ fn guess_mime_type(path: &std::path::Path) -> &'static str {
 }
 
 #[tauri::command]
-fn pick_files() -> Result<Vec<PickedFile>, String> {
+async fn pick_files() -> Result<Vec<PickedFile>, String> {
     #[cfg(windows)]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-            $d = New-Object System.Windows.Forms.OpenFileDialog; \
-            $d.Multiselect = $true; \
-            $d.Title = '选择要发送的附件'; \
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
-              $d.FileNames | ForEach-Object { Write-Output $_ } \
-            }";
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("打开文件选择器失败: {e}"))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        tokio::task::spawn_blocking(|| {
+            let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                Add-Type -AssemblyName System.Windows.Forms; \
+                $owner = New-Object System.Windows.Forms.Form; \
+                $owner.TopMost = $true; \
+                $d = New-Object System.Windows.Forms.OpenFileDialog; \
+                $d.Multiselect = $true; \
+                $d.Title = '选择要发送的附件'; \
+                if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { \
+                  $d.FileNames | ForEach-Object { [Console]::Out.WriteLine($_) } \
+                }; \
+                $owner.Dispose()";
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("打开文件选择器失败: {e}"))?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut out = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let p = std::path::Path::new(trimmed);
+                if let Ok(meta) = std::fs::metadata(p) {
+                    let filename = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    out.push(PickedFile {
+                        filename,
+                        path: trimmed.to_string(),
+                        size_bytes: meta.len(),
+                        mime_type: guess_mime_type(p).to_string(),
+                    });
+                }
             }
-            let p = std::path::Path::new(trimmed);
-            if let Ok(meta) = std::fs::metadata(p) {
-                let filename = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("attachment")
-                    .to_string();
-                out.push(PickedFile {
-                    filename,
-                    path: trimmed.to_string(),
-                    size_bytes: meta.len(),
-                    mime_type: guess_mime_type(p).to_string(),
-                });
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("文件选择器任务异常: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -290,33 +340,45 @@ fn pick_files() -> Result<Vec<PickedFile>, String> {
 }
 
 #[tauri::command]
-fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        let desc = title
-            .unwrap_or_else(|| "请选择文件夹".to_string())
-            .replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{desc}'; \
-             $d.ShowNewFolderButton = $true; \
-             $res = $d.ShowDialog(); \
-             if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
-        );
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("打开文件夹选择器失败: {e}"))?;
-        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if selected.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(selected))
-        }
+        tokio::task::spawn_blocking(move || {
+            let desc = title
+                .unwrap_or_else(|| "请选择文件夹".to_string())
+                .replace('\'', "''");
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 $owner = New-Object System.Windows.Forms.Form; \
+                 $owner.TopMost = $true; \
+                 $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                 $d.Description = '{desc}'; \
+                 $d.ShowNewFolderButton = $true; \
+                 $res = $d.ShowDialog($owner); \
+                 if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.WriteLine($d.SelectedPath) }}; \
+                 $owner.Dispose()"
+            );
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("打开文件夹选择器失败: {e}"))?;
+            let selected = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .to_string();
+            if selected.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(selected))
+            }
+        })
+        .await
+        .map_err(|e| format!("文件夹选择器任务异常: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -682,6 +744,7 @@ fn main() {
             copy_text,
             open_external_url,
             open_local_file,
+            read_preview_file,
             pick_files,
             pick_folder,
             set_custom_data_dir,

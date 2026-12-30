@@ -2,9 +2,12 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use seeyoumail_proto::{AccountSummary, AuthType, ProxyMode, TlsMode};
+use seeyoumail_proto::{
+    AccountDirectory, AccountSummary, AuthType, DirectoryContact, ProxyMode, TlsMode,
+};
 
 use crate::blobs::BlobStore;
+use crate::carddav::{extract_email_domain, is_public_email_domain, FetchedCardDavContact};
 use crate::mime::{MailAddress, ParsedAttachmentMeta, ParsedMessage};
 use crate::Result;
 
@@ -165,6 +168,22 @@ CREATE TABLE IF NOT EXISTS pending_remote_ops (
 
 CREATE INDEX IF NOT EXISTS idx_pending_remote_ops_acc
     ON pending_remote_ops(account_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS directory_contacts (
+    id           TEXT PRIMARY KEY,
+    account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    email        TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    group_path   TEXT NOT NULL DEFAULT '',
+    title        TEXT NOT NULL DEFAULT '',
+    phone        TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL DEFAULT 'carddav',
+    updated_at   INTEGER NOT NULL,
+    UNIQUE(account_id, email, group_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_directory_contacts_acc
+    ON directory_contacts(account_id, group_path, display_name);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     subject, from_name, from_addr, snippet, text_plain,
@@ -1195,6 +1214,185 @@ pub fn list_outbox_all(conn: &Connection) -> Result<Vec<OutboxRow>> {
         })
     })?;
     Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Replace all CardDAV-synced directory contacts for an account.
+pub fn replace_carddav_contacts(
+    conn: &Connection,
+    account_id: &str,
+    contacts: &[FetchedCardDavContact],
+) -> Result<usize> {
+    let now = now_unix();
+    conn.execute(
+        "DELETE FROM directory_contacts WHERE account_id = ?1 AND source = 'carddav'",
+        params![account_id],
+    )?;
+    let mut inserted = 0usize;
+    let mut stmt = conn.prepare(
+        "INSERT OR REPLACE INTO directory_contacts
+            (id, account_id, email, display_name, group_path, title, phone, source, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'carddav', ?8)",
+    )?;
+    for c in contacts {
+        let email_clean = c.email.trim().to_ascii_lowercase();
+        if email_clean.is_empty() || !email_clean.contains('@') {
+            continue;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        if stmt
+            .execute(params![
+                id,
+                account_id,
+                email_clean,
+                c.display_name.trim(),
+                c.group_path.trim(),
+                c.title.trim(),
+                c.phone.trim(),
+                now
+            ])
+            .is_ok()
+        {
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
+}
+
+/// List directory contacts grouped by account:
+/// 1. Includes all CardDAV-synced enterprise/org contacts (with multi-level `group_path`).
+/// 2. Automatically infers same-domain colleagues from historical messages for enterprise-domain accounts
+///    as a fallback (deduplicated against CardDAV contacts).
+pub fn list_account_directories(conn: &Connection) -> Result<Vec<AccountDirectory>> {
+    let accounts = list_accounts(conn)?;
+    let mut result = Vec::new();
+
+    for acc in accounts {
+        let domain = extract_email_domain(&acc.email);
+        if domain.is_empty() {
+            continue;
+        }
+        let is_enterprise = !is_public_email_domain(&domain);
+        let self_email_lower = acc.email.trim().to_ascii_lowercase();
+
+        // 1. Load CardDAV-synced contacts for this account
+        let mut contacts: Vec<DirectoryContact> = Vec::new();
+        let mut known_emails = std::collections::HashSet::<String>::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_id, email, display_name, group_path, title, phone, source
+                 FROM directory_contacts
+                 WHERE account_id = ?1
+                 ORDER BY group_path ASC, display_name ASC, email ASC",
+            )?;
+            let rows = stmt.query_map(params![acc.id], |r| {
+                Ok(DirectoryContact {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    email: r.get(2)?,
+                    display_name: r.get(3)?,
+                    group_path: r.get(4)?,
+                    title: r.get(5)?,
+                    phone: r.get(6)?,
+                    source: r.get(7)?,
+                })
+            })?;
+            for c in rows.flatten() {
+                known_emails.insert(c.email.to_ascii_lowercase());
+                contacts.push(c);
+            }
+        }
+        let synced_count = contacts.len();
+
+        // 2. For enterprise domains, infer same-domain contacts from sent/received messages as fallback
+        let mut inferred_count = 0usize;
+        if is_enterprise {
+            let suffix = format!("@{domain}");
+            let mut inferred_map = std::collections::BTreeMap::<String, String>::new();
+
+            let mut stmt = conn.prepare(
+                "SELECT from_addr, from_name, to_json, cc_json
+                 FROM messages
+                 WHERE account_id = ?1
+                 ORDER BY sent_at DESC
+                 LIMIT 2000",
+            )?;
+            let rows = stmt.query_map(params![acc.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+
+            let mut collect_addr = |addr_raw: &str, name_raw: &str| {
+                let addr = addr_raw.trim().to_ascii_lowercase();
+                if addr.is_empty()
+                    || addr == self_email_lower
+                    || !addr.ends_with(&suffix)
+                    || known_emails.contains(&addr)
+                {
+                    return;
+                }
+                let name = name_raw.trim().trim_matches('"').trim();
+                let entry = inferred_map.entry(addr.clone()).or_default();
+                if entry.is_empty() && !name.is_empty() && !name.eq_ignore_ascii_case(&addr) {
+                    *entry = name.to_string();
+                }
+            };
+
+            for row in rows.flatten() {
+                let (from_addr, from_name, to_json, cc_json) = row;
+                collect_addr(&from_addr, &from_name);
+                if let Ok(list) = serde_json::from_str::<Vec<MailAddress>>(&to_json) {
+                    for item in list {
+                        collect_addr(&item.address, &item.name);
+                    }
+                }
+                if let Ok(list) = serde_json::from_str::<Vec<MailAddress>>(&cc_json) {
+                    for item in list {
+                        collect_addr(&item.address, &item.name);
+                    }
+                }
+            }
+
+            for (email, name) in inferred_map {
+                let display_name = if name.is_empty() {
+                    email.split('@').next().unwrap_or(&email).to_string()
+                } else {
+                    name
+                };
+                contacts.push(DirectoryContact {
+                    id: format!("inferred:{}:{}", acc.id, email),
+                    account_id: acc.id.clone(),
+                    email,
+                    display_name,
+                    group_path: "同域名往来联系人".to_string(),
+                    title: String::new(),
+                    phone: String::new(),
+                    source: "domain_inferred".to_string(),
+                });
+                inferred_count += 1;
+            }
+        }
+
+        // Show enterprise-domain accounts always (even if 0 contacts yet, so user can click sync),
+        // and show consumer-domain accounts only if they actually synced CardDAV contacts.
+        if is_enterprise || !contacts.is_empty() {
+            result.push(AccountDirectory {
+                account_id: acc.id,
+                account_email: acc.email,
+                account_display_name: acc.display_name,
+                domain,
+                is_enterprise_domain: is_enterprise,
+                synced_count,
+                inferred_count,
+                contacts,
+            });
+        }
+    }
+
+    Ok(result)
 }
 
 /// Seed an elegant welcome experience when the database has zero accounts,

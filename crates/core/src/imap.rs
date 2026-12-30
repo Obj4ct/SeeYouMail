@@ -320,6 +320,96 @@ pub fn decode_imap_utf7(input: &str) -> String {
     out
 }
 
+/// Encode a UTF-8 folder name into IMAP Modified UTF-7 (RFC 3501 Section 5.1.3).
+pub fn encode_imap_utf7(input: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut non_ascii = Vec::<u16>::new();
+
+    let flush = |buf: &mut Vec<u16>, out: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        out.push('&');
+        let mut bytes = Vec::with_capacity(buf.len() * 2);
+        for &u in buf.iter() {
+            bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            let b1 = bytes.get(i + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(i + 2).copied().unwrap_or(0);
+            let rem = bytes.len() - i;
+            out.push(B64[(b0 >> 2) as usize] as char);
+            out.push(B64[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if rem >= 2 {
+                out.push(B64[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if rem >= 3 {
+                out.push(B64[(b2 & 0x3f) as usize] as char);
+            }
+            i += 3;
+        }
+        out.push('-');
+        buf.clear();
+    };
+
+    for ch in input.chars() {
+        let code = ch as u32;
+        if (0x20..=0x7e).contains(&code) {
+            flush(&mut non_ascii, &mut out);
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            let mut u16_buf = [0u16; 2];
+            for &u in ch.encode_utf16(&mut u16_buf).iter() {
+                non_ascii.push(u);
+            }
+        }
+    }
+    flush(&mut non_ascii, &mut out);
+    out
+}
+
+/// Create a remote IMAP folder (`CREATE`).
+pub async fn create_remote_folder(session: &mut TlsImapSession, remote_name: &str) -> Result<()> {
+    session
+        .create(remote_name)
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP CREATE {remote_name} 失败: {e}")))?;
+    Ok(())
+}
+
+/// Rename a remote IMAP folder (`RENAME`).
+pub async fn rename_remote_folder(
+    session: &mut TlsImapSession,
+    old_remote_name: &str,
+    new_remote_name: &str,
+) -> Result<()> {
+    session
+        .rename(old_remote_name, new_remote_name)
+        .await
+        .map_err(|e| {
+            CoreError::Protocol(format!(
+                "IMAP RENAME {old_remote_name} -> {new_remote_name} 失败: {e}"
+            ))
+        })?;
+    Ok(())
+}
+
+/// Delete a remote IMAP folder (`DELETE`).
+pub async fn delete_remote_folder(session: &mut TlsImapSession, remote_name: &str) -> Result<()> {
+    session
+        .delete(remote_name)
+        .await
+        .map_err(|e| CoreError::Protocol(format!("IMAP DELETE {remote_name} 失败: {e}")))?;
+    Ok(())
+}
+
 /// Fetch new UIDs strictly greater than `since_uid` (capped to `max_batch` most recent).
 pub async fn fetch_new_messages(
     session: &mut TlsImapSession,
@@ -688,4 +778,24 @@ pub async fn wait_inbox_idle(
         let _ = s.logout().await;
     }
     Ok(has_new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imap_utf7_roundtrip() {
+        for sample in [
+            "Work",
+            "工作/项目",
+            "重要&通知",
+            "账单2026",
+            "A&B/中文测试",
+        ] {
+            let encoded = encode_imap_utf7(sample);
+            let decoded = decode_imap_utf7(&encoded);
+            assert_eq!(decoded, sample, "roundtrip failed for {sample} -> {encoded}");
+        }
+    }
 }

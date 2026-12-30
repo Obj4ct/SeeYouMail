@@ -5,6 +5,8 @@ export type AuthType = 'password' | 'oauth2';
 export interface AppConfig {
   language: string;
   theme: 'system' | 'light' | 'dark';
+  glass_style: 'white-flow' | 'aurora' | 'minimal';
+  glass_intensity: number;
   close_grace_secs: number; // 0 | 30 | 120 | -1
   undo_send_secs: number; // 0 | 5 | 10
   auto_copy_otp: boolean;
@@ -178,4 +180,32 @@ export interface DaemonStatus {
   pending_outbox_count: number;
   data_dir: string;
   portable: boolean;
+}
+
+export interface DirectoryContact {
+  id: string;
+  account_id: string;
+  email: string;
+  display_name: string;
+  group_path: string;
+  title: string;
+  phone: string;
+  source: 'carddav' | 'domain_inferred' | string;
+}
+
+export interface AccountDirectory {
+  account_id: string;
+  account_email: string;
+  account_display_name: string;
+  domain: string;
+  is_enterprise_domain: boolean;
+  synced_count: number;
+  inferred_count: number;
+  contacts: DirectoryContact[];
+}
+
+export interface ContactsSyncResult {
+  synced_accounts: number;
+  total_contacts: number;
+  message: string;
 }

@@ -129,10 +129,57 @@ fn main() {
             NotifyAction::CopyOtp { code, .. } => {
                 // Zero-UI clipboard copy keeps daemon at 2-4 MB without waking WebView2!
                 let _ = seeyoumail_platform::set_clipboard_text(&code);
-                tracing::info!("Copied OTP code directly from toast without launching UI");
+                tracing::info!("Copied OTP code directly from notification without launching UI");
             }
             NotifyAction::OpenMessage { message_id } => {
                 state_notify.request_ui_window(Some(message_id), false);
+            }
+            NotifyAction::TrashMessage { message_id, .. } => {
+                let changed = {
+                    let conn = state_notify.db.lock().unwrap();
+                    let trash_id: Option<String> = conn
+                        .query_row(
+                            "SELECT f.id FROM folders f JOIN messages m ON m.account_id = f.account_id
+                             WHERE m.id = ?1 AND f.role = 'trash'
+                             ORDER BY CASE WHEN f.remote_name != 'Trash' THEN 0 ELSE 1 END, f.last_synced_uid DESC
+                             LIMIT 1",
+                            rusqlite::params![message_id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(tid) = trash_id {
+                        conn.execute(
+                            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+                            rusqlite::params![tid, message_id],
+                        )
+                        .map(|n| n > 0)
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    state_notify.notify_db_changed(&["messages", "folders"], None);
+                    state_notify.refresh_tray_unread();
+                }
+            }
+            NotifyAction::UndoTrash {
+                message_id,
+                original_folder_id,
+            } => {
+                let changed = {
+                    let conn = state_notify.db.lock().unwrap();
+                    conn.execute(
+                        "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+                        rusqlite::params![original_folder_id, message_id],
+                    )
+                    .map(|n| n > 0)
+                    .unwrap_or(false)
+                };
+                if changed {
+                    state_notify.notify_db_changed(&["messages", "folders"], None);
+                    state_notify.refresh_tray_unread();
+                }
             }
             NotifyAction::OpenApp => {
                 state_notify.request_ui_window(None, false);

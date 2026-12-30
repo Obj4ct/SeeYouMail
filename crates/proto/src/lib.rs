@@ -147,6 +147,10 @@ pub mod methods {
     pub const SYNC_FETCH_BODY: &str = "sync.fetch_body";
     pub const SYNC_DOWNLOAD_ATTACHMENT: &str = "sync.download_attachment";
 
+    pub const FOLDER_CREATE: &str = "folder.create";
+    pub const FOLDER_RENAME: &str = "folder.rename";
+    pub const FOLDER_DELETE: &str = "folder.delete";
+
     pub const MESSAGE_MARK_READ: &str = "message.mark_read";
     pub const MESSAGE_TOGGLE_STAR: &str = "message.toggle_star";
     pub const MESSAGE_MOVE: &str = "message.move";
@@ -163,6 +167,11 @@ pub mod methods {
 
     pub const EXPORT_EML: &str = "export.eml";
     pub const UPDATE_CHECK: &str = "update.check";
+
+    pub const CONTACTS_DIRECTORY_LIST: &str = "contacts.directory_list";
+    pub const CONTACTS_SYNC: &str = "contacts.sync";
+
+    pub const NOTIFY_TEST: &str = "notify.test";
 }
 
 /// Well-known Push Event names (Daemon -> UI)
@@ -289,11 +298,23 @@ fn default_sync_mode() -> String {
     "poll_30".to_string()
 }
 
+fn default_glass_style() -> String {
+    "white-flow".to_string()
+}
+
+fn default_glass_intensity() -> u8 {
+    65
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub language: String,
     pub theme: String,                   // "system" | "light" | "dark"
+    #[serde(default = "default_glass_style")]
+    pub glass_style: String,             // "white-flow" | "aurora" | "minimal"
+    #[serde(default = "default_glass_intensity")]
+    pub glass_intensity: u8,             // 0..=100
     pub close_grace_secs: i64,           // 0 | 30 | 120 | -1 (minimize only)
     pub undo_send_secs: u64,             // 0 | 5 | 10
     pub auto_copy_otp: bool,             // default false
@@ -317,6 +338,8 @@ impl Default for AppConfig {
         Self {
             language: "zh-CN".to_string(),
             theme: "system".to_string(),
+            glass_style: default_glass_style(),
+            glass_intensity: default_glass_intensity(),
             close_grace_secs: 30,
             undo_send_secs: 5,
             auto_copy_otp: false,
@@ -524,6 +547,67 @@ pub struct OAuthPollResult {
 pub struct SyncTriggerParams {
     pub account_id: Option<String>,
     pub folder_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderCreateParams {
+    pub account_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderCreateResult {
+    pub folder_id: String,
+    pub remote_name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderRenameParams {
+    pub folder_id: String,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderDeleteParams {
+    pub folder_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryContact {
+    pub id: String,
+    pub account_id: String,
+    pub email: String,
+    pub display_name: String,
+    pub group_path: String,
+    pub title: String,
+    pub phone: String,
+    /// "carddav" | "domain_inferred"
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountDirectory {
+    pub account_id: String,
+    pub account_email: String,
+    pub account_display_name: String,
+    pub domain: String,
+    pub is_enterprise_domain: bool,
+    pub synced_count: usize,
+    pub inferred_count: usize,
+    pub contacts: Vec<DirectoryContact>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContactsSyncParams {
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactsSyncResult {
+    pub synced_accounts: usize,
+    pub total_contacts: usize,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

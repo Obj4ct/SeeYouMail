@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Paperclip, Send, X } from 'lucide-react';
+import { AlertTriangle, FileEdit, Paperclip, Send, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
 import { daemonCall, formatBytes, pickFiles, type PickedFile } from '../api';
 import {
@@ -49,7 +49,9 @@ export const ComposeModal: React.FC<Props> = ({
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<PickedFile[]>([]);
-  const [saveDraftRemote, setSaveDraftRemote] = useState(syncDraftsRemote);
+  const [draftPromptOpen, setDraftPromptOpen] = useState(false);
+  const [closePromptOpen, setClosePromptOpen] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [autoSaveContacts, setAutoSaveContacts] = useState<boolean>(() => {
     const raw = localStorage.getItem('seeyoumail.autoSaveContacts');
     return raw === null ? true : raw === 'true';
@@ -58,6 +60,7 @@ export const ComposeModal: React.FC<Props> = ({
 
   const savedContacts = externalContacts ?? localContacts;
   const prevOpenRef = useRef(false);
+  const initialSnapshotRef = useRef({ to: '', cc: '', subject: '', body: '' });
 
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
@@ -67,27 +70,36 @@ export const ComposeModal: React.FC<Props> = ({
     if (!externalContacts) {
       setLocalContacts(loadSavedContacts());
     }
-    setSaveDraftRemote(syncDraftsRemote);
+    setDraftPromptOpen(false);
+    setClosePromptOpen(false);
     const defaultAcc = accounts.find((a) => a.enabled)?.id ?? accounts[0]?.id ?? '';
     setAccountId(replyTo?.account_id || defaultAcc);
 
+    let initTo: string[] = [];
+    let initCc: string[] = [];
+    let initSubject = '';
+    let initBody = '';
     if (replyTo && (mode === 'reply' || mode === 'replyAll')) {
-      setToList(replyTo.from_addr ? [replyTo.from_addr] : []);
-      setCcList([]);
-      setSubject(replyTo.subject.startsWith('Re:') ? replyTo.subject : `Re: ${replyTo.subject}`);
-      setBody(`\n\n--- 原邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1000)}`);
+      initTo = replyTo.from_addr ? [replyTo.from_addr] : [];
+      initSubject = replyTo.subject.startsWith('Re:') ? replyTo.subject : `Re: ${replyTo.subject}`;
+      initBody = `\n\n--- 原邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1000)}`;
     } else if (replyTo && mode === 'forward') {
-      setToList([]);
-      setCcList([]);
-      setSubject(replyTo.subject.startsWith('Fwd:') ? replyTo.subject : `Fwd: ${replyTo.subject}`);
-      setBody(`\n\n--- 转发邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1500)}`);
+      initSubject = replyTo.subject.startsWith('Fwd:') ? replyTo.subject : `Fwd: ${replyTo.subject}`;
+      initBody = `\n\n--- 转发邮件 (${replyTo.from_name || replyTo.from_addr}) ---\n${replyTo.text_plain.slice(0, 1500)}`;
     } else {
-      setToList(initialTo && initialTo.length > 0 ? [...initialTo] : []);
-      setCcList([]);
-      setSubject('');
-      setBody('');
+      initTo = initialTo && initialTo.length > 0 ? [...initialTo] : [];
     }
+    setToList(initTo);
+    setCcList(initCc);
+    setSubject(initSubject);
+    setBody(initBody);
     setAttachments([]);
+    initialSnapshotRef.current = {
+      to: initTo.join(','),
+      cc: initCc.join(','),
+      subject: initSubject,
+      body: initBody,
+    };
     // Only reset form state on modal open transition; never wipe user input when accounts refresh in background
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, replyTo, mode, initialTo]);
@@ -147,8 +159,34 @@ export const ComposeModal: React.FC<Props> = ({
     setAttachments((prev) => prev.filter((a) => a.path !== path));
   };
 
-  const handleSaveDraft = async () => {
-    if (!accountId) return;
+  const hasUnsavedChanges =
+    toList.join(',') !== initialSnapshotRef.current.to ||
+    ccList.join(',') !== initialSnapshotRef.current.cc ||
+    subject !== initialSnapshotRef.current.subject ||
+    body !== initialSnapshotRef.current.body ||
+    attachments.length > 0;
+
+  const hasAnyContent =
+    toList.length > 0 ||
+    ccList.length > 0 ||
+    subject.trim().length > 0 ||
+    body.trim().length > 0 ||
+    attachments.length > 0;
+
+  const handleRequestClose = () => {
+    if (hasUnsavedChanges && hasAnyContent) {
+      setClosePromptOpen(true);
+    } else {
+      onClose();
+    }
+  };
+
+  const handleSaveDraft = async (syncRemote: boolean, closeAfter = false) => {
+    if (!accountId) {
+      onToast('请先添加一个可用邮箱账号');
+      return;
+    }
+    setSavingDraft(true);
     try {
       await daemonCall('draft.save', {
         account_id: accountId,
@@ -167,11 +205,25 @@ export const ComposeModal: React.FC<Props> = ({
           content_id: null,
           is_inline: false,
         })),
-        sync_remote: saveDraftRemote,
+        sync_remote: syncRemote,
       });
-      onToast(saveDraftRemote ? '已保存草稿并同步到远端' : '已保存到本地草稿箱');
+      onToggleSyncDraftsRemote?.(syncRemote);
+      initialSnapshotRef.current = {
+        to: toList.join(','),
+        cc: ccList.join(','),
+        subject,
+        body,
+      };
+      setDraftPromptOpen(false);
+      setClosePromptOpen(false);
+      onToast(syncRemote ? '已保存草稿并同步到远端' : '已保存到本地草稿箱');
+      if (closeAfter) {
+        onClose();
+      }
     } catch (e) {
       onToast(`保存草稿失败：${String(e)}`);
+    } finally {
+      setSavingDraft(false);
     }
   };
 
@@ -236,7 +288,10 @@ export const ComposeModal: React.FC<Props> = ({
           <div className="text-sm font-semibold">
             {mode === 'forward' ? '转发邮件' : mode === 'reply' ? '回复邮件' : '写新邮件'}
           </div>
-          <button onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800">
+          <button
+            onClick={handleRequestClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -342,29 +397,13 @@ export const ComposeModal: React.FC<Props> = ({
               添加附件
             </button>
             <button
-              onClick={handleSaveDraft}
+              onClick={() => setDraftPromptOpen(true)}
               className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               存为草稿
             </button>
             <label
               className="ml-1 inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-              title="勾选后，点击「存为草稿」会同时同步到邮箱远端草稿箱"
-            >
-              <input
-                type="checkbox"
-                checked={saveDraftRemote}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setSaveDraftRemote(next);
-                  onToggleSyncDraftsRemote?.(next);
-                }}
-                className="h-3.5 w-3.5 accent-brand-600"
-              />
-              <span>同步到远端</span>
-            </label>
-            <label
-              className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
               title="勾选后，在写邮件界面添加的新收件人会自动同步到左侧「联系人」菜单"
             >
               <input
@@ -382,7 +421,7 @@ export const ComposeModal: React.FC<Props> = ({
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="rounded-lg px-3.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               取消
@@ -398,6 +437,127 @@ export const ComposeModal: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {/* Save Draft choice dialog (local vs remote) */}
+      {draftPromptOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!savingDraft) setDraftPromptOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-2xl glass-modal p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-600/10 text-brand-600 dark:bg-brand-500/20 dark:text-blue-400">
+                <FileEdit className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  保存草稿到哪里？
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  请选择仅保存到本地草稿箱，或同时同步到远端邮箱服务器的草稿箱。
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => handleSaveDraft(true, false)}
+                className="w-full rounded-xl bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
+              >
+                同时保存到远端
+              </button>
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => handleSaveDraft(false, false)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                仅保存到本地
+              </button>
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => setDraftPromptOpen(false)}
+                className="w-full rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved changes prompt on closing compose window */}
+      {closePromptOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!savingDraft) setClosePromptOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-2xl glass-modal p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400">
+                <FileEdit className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  是否保存当前草稿？
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  您有尚未发送的邮件内容。关闭前是否将其保存到草稿箱？
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => handleSaveDraft(false, true)}
+                className="w-full rounded-xl bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
+              >
+                保存至本地并关闭
+              </button>
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => handleSaveDraft(true, true)}
+                className="w-full rounded-xl border border-brand-200 bg-brand-50 px-3.5 py-2 text-xs font-medium text-brand-700 transition hover:bg-brand-100 disabled:opacity-50 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-blue-200 dark:hover:bg-brand-500/25"
+              >
+                保存并同步远端后关闭
+              </button>
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => {
+                  setClosePromptOpen(false);
+                  onClose();
+                }}
+                className="w-full rounded-xl border border-rose-200 bg-white px-3.5 py-2 text-xs font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-slate-800 dark:text-rose-400 dark:hover:bg-rose-950/40"
+              >
+                不保存，直接关闭
+              </button>
+              <button
+                type="button"
+                disabled={savingDraft}
+                onClick={() => setClosePromptOpen(false)}
+                className="w-full rounded-xl px-3.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                继续编辑
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

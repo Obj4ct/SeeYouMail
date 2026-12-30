@@ -18,6 +18,8 @@ export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS
 const defaultConfig: AppConfig = {
   language: 'zh-CN',
   theme: 'system',
+  glass_style: 'white-flow',
+  glass_intensity: 65,
   close_grace_secs: 30,
   undo_send_secs: 5,
   auto_copy_otp: false,
@@ -153,6 +155,19 @@ export async function openLocalFile(path: string): Promise<void> {
   if (isTauri()) {
     await invoke('open_local_file', { path });
   }
+}
+
+export interface PreviewFileData {
+  base64: string;
+  mime_type: string;
+  size_bytes: number;
+}
+
+export async function readPreviewFile(path: string): Promise<PreviewFileData> {
+  if (!isTauri()) {
+    throw new Error('仅桌面客户端支持内嵌附件预览');
+  }
+  return invoke<PreviewFileData>('read_preview_file', { path });
 }
 
 export interface PickedFile {

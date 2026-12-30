@@ -6,6 +6,8 @@ mod win_cred;
 #[cfg(windows)]
 mod win_notify;
 #[cfg(windows)]
+mod win_notify_card;
+#[cfg(windows)]
 mod win_sys;
 #[cfg(windows)]
 mod win_tray;
@@ -191,21 +193,45 @@ pub enum TrayEvent {
     SystemResume,
 }
 
-/// User actions triggered from an OS toast notification.
+/// User actions triggered from a notification card or OS toast.
 #[derive(Debug, Clone)]
 pub enum NotifyAction {
     CopyOtp { code: String, message_id: String },
     OpenMessage { message_id: String },
+    TrashMessage { message_id: String, original_folder_id: Option<String> },
+    UndoTrash { message_id: String, original_folder_id: String },
     OpenApp,
+}
+
+/// Visual theme snapshot mirrored from `AppConfig` for native notification rendering.
+#[derive(Debug, Clone)]
+pub struct NotificationTheme {
+    pub theme: String,           // "system" | "light" | "dark"
+    pub glass_style: String,     // "white-flow" | "aurora" | "minimal"
+    pub glass_intensity: u8,     // 0..=100
+}
+
+impl Default for NotificationTheme {
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            glass_style: "white-flow".to_string(),
+            glass_intensity: 65,
+        }
+    }
 }
 
 /// Payload for showing a new-mail or OTP notification.
 #[derive(Debug, Clone)]
 pub struct MailNotification {
     pub message_id: String,
-    pub title: String,
-    pub body: String,
+    pub original_folder_id: Option<String>,
+    pub sender: String,
+    pub subject: String,
+    pub body_preview: String,
     pub otp_code: Option<String>,
+    pub theme: NotificationTheme,
+    pub is_test: bool,
 }
 
 /// Create the platform credential store (CredMan for standard, DPAPI vault for portable).
@@ -433,10 +459,12 @@ impl TrayHandle {
     }
 }
 
-/// Native Windows Toast Notifier with interactive OTP copy button and balloon fallback.
+/// Native themed notification card with automatic fallback to Windows Toast.
 pub struct Notifier {
     #[cfg(windows)]
-    inner: win_notify::WinToastNotifier,
+    card: Option<win_notify_card::WinCardNotifier>,
+    #[cfg(windows)]
+    fallback: win_notify::WinToastNotifier,
 }
 
 impl Notifier {
@@ -446,9 +474,16 @@ impl Notifier {
     {
         #[cfg(windows)]
         {
-            Self {
-                inner: win_notify::WinToastNotifier::new(app_icon_path, on_action),
-            }
+            let cb = std::sync::Arc::new(on_action);
+            let cb_card = std::sync::Arc::clone(&cb);
+            let cb_fb = std::sync::Arc::clone(&cb);
+            let card = win_notify_card::WinCardNotifier::new(app_icon_path.clone(), move |act| {
+                cb_card(act);
+            });
+            let fallback = win_notify::WinToastNotifier::new(app_icon_path, move |act| {
+                cb_fb(act);
+            });
+            Self { card, fallback }
         }
         #[cfg(not(windows))]
         {
@@ -457,11 +492,16 @@ impl Notifier {
         }
     }
 
-    /// Show notification via WinRT Toast; returns `Err` only if Toast is unavailable so caller can fall back to tray balloon.
+    /// Show custom themed Win32 notification card; silently falls back to WinRT Toast on error.
     pub fn show(&self, notif: &MailNotification) -> Result<()> {
         #[cfg(windows)]
         {
-            self.inner.show(notif)
+            if let Some(card) = &self.card {
+                if card.show(notif).is_ok() {
+                    return Ok(());
+                }
+            }
+            self.fallback.show(notif)
         }
         #[cfg(not(windows))]
         {
