@@ -25,7 +25,7 @@ Compress-Archive -Path "$StageDir\*" -DestinationPath $PayloadZip -CompressionLe
 $Csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework64\v4.*\csc.exe" | Select-Object -First 1 -ExpandProperty FullName
 if (-not $Csc) { throw "未找到 .NET Framework csc.exe 编译器" }
 
-$SetupExe = Join-Path $OutDir "SeeYouMail思邮-1.0.0-windows-x64-setup.exe"
+$SetupExe = Join-Path $OutDir "SeeYouMail-1.1.0-windows-x64-setup.exe"
 $SetupCs = Join-Path $PSScriptRoot "Setup.cs"
 $IconPath = Join-Path $Root "assets\icons\seeyoumail.ico"
 

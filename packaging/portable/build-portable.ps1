@@ -32,7 +32,7 @@ if (-not (Test-Path (Join-Path $StageDir "portable.flag"))) {
     New-Item -ItemType File -Force -Path (Join-Path $StageDir "portable.flag") | Out-Null
 }
 
-$ZipPath = Join-Path $OutDir "SeeYouMail思邮-1.0.0-windows-x64-developer-portable.zip"
+$ZipPath = Join-Path $OutDir "SeeYouMail-1.1.0-windows-x64-portable.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Get-ChildItem -Path $StageDir -Exclude "data" | Compress-Archive -DestinationPath $ZipPath -CompressionLevel Optimal
 

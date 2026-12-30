@@ -2,13 +2,13 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "SeeYouMail思邮"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.1.0"
 !define APP_EXE "seeyoumail-ui.exe"
 !define DAEMON_EXE "seeyoumail-daemon.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SeeYouMail"
 
 Name "${APP_NAME}"
-OutFile "..\output\SeeYouMail思邮-${APP_VERSION}-windows-x64-setup.exe"
+OutFile "..\output\SeeYouMail-${APP_VERSION}-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\SeeYouMail"
 InstallDirRegKey HKCU "Software\SeeYouMail" "InstallDir"
 RequestExecutionLevel user
